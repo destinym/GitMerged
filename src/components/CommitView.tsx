@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  Archive,
   Check,
   FileCode2,
   RefreshCw,
@@ -33,8 +34,35 @@ export function CommitView({
   const [loadingDiff, setLoadingDiff] = useState(false);
 
   const [message, setMessage] = useState("");
+  const [amend, setAmend] = useState(false);
   const [submitting, setSubmitting] = useState<"commit" | "push" | null>(null);
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+
+  const toggleAmend = async (checked: boolean) => {
+    setAmend(checked);
+    if (checked && !message.trim()) {
+      try {
+        const lastMsg = await invoke<string>("last_commit_message", { repoPath });
+        if (lastMsg) setMessage(lastMsg);
+      } catch {
+        // ignore if repo has no commits yet
+      }
+    }
+  };
+
+  const handleQuickStash = async () => {
+    try {
+      const repo = await invoke<RepoInfo>("stash_save_cmd", {
+        repoPath,
+        message: message.trim() || null,
+        includeUntracked: true,
+      });
+      onRepoUpdated(repo, t("notice.stashed"));
+      await loadChanges();
+    } catch (e) {
+      onError(String(e));
+    }
+  };
 
   const loadChanges = async () => {
     setLoadingList(true);
@@ -128,7 +156,7 @@ export function CommitView({
 
   const handleCommit = async (push: boolean) => {
     const files = changes.filter((c) => checkedPaths.has(c.path)).map((c) => c.path);
-    if (files.length === 0 || !message.trim() || submitting) return;
+    if ((!amend && files.length === 0) || !message.trim() || submitting) return;
 
     setSubmitting(push ? "push" : "commit");
     try {
@@ -137,8 +165,10 @@ export function CommitView({
         files,
         message: message.trim(),
         push,
+        amend,
       });
       setMessage("");
+      setAmend(false);
       setCheckedPaths(new Set());
       onRepoUpdated(result.repo, result.message);
       await loadChanges();
@@ -166,7 +196,7 @@ export function CommitView({
   };
 
   const selectedCount = changes.filter((c) => checkedPaths.has(c.path)).length;
-  const canCommit = selectedCount > 0 && message.trim().length > 0 && submitting === null;
+  const canCommit = (selectedCount > 0 || amend) && message.trim().length > 0 && submitting === null;
 
   return (
     <div className="commit-workspace">
@@ -253,6 +283,24 @@ export function CommitView({
         </div>
 
         <div className="commit-composer">
+          <div className="commit-options-row">
+            <label className="modal-checkbox">
+              <input
+                type="checkbox"
+                checked={amend}
+                onChange={(e) => void toggleAmend(e.target.checked)}
+              />
+              <span>{t("commit.amend")}</span>
+            </label>
+            <button
+              className="btn btn-sm"
+              disabled={changes.length === 0 || submitting !== null}
+              onClick={handleQuickStash}
+              title={t("stash.saveBtn")}
+            >
+              <Archive size={11} /> {t("commit.stashBtn")}
+            </button>
+          </div>
           <textarea
             className="commit-textarea"
             rows={4}

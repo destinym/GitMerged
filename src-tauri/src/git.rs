@@ -11,10 +11,39 @@ pub struct RepoInfo {
     pub path: String,
     pub branch: String,
     pub is_merging: bool,
+    pub is_rebasing: bool,
     pub changes_count: usize,
     pub ahead_count: usize,
+    pub stashes_count: usize,
+    pub tags_count: usize,
     pub conflicts: Vec<ConflictFileEntry>,
     pub branches: Vec<BranchEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StashEntry {
+    pub index: usize,
+    pub reference: String,
+    pub message: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagEntry {
+    pub name: String,
+    pub commit_hash: String,
+    pub date: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebasePlanItem {
+    pub hash: String,
+    pub action: String, // "pick" | "reword" | "squash" | "fixup" | "drop"
+    pub new_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,8 +169,11 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
         .unwrap_or_else(|_| "HEAD".to_string());
 
     let is_merging = run_git(&root, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok();
+    let is_rebasing = check_is_rebasing(&root);
     let conflicts = list_conflict_files(&root)?;
     let changes_count = list_working_changes(&root).map(|v| v.len()).unwrap_or(0);
+    let stashes_count = list_stashes(&root).map(|v| v.len()).unwrap_or(0);
+    let tags_count = list_tags(&root).map(|v| v.len()).unwrap_or(0);
     let ahead_count = run_git(&root, &["rev-list", "--count", "@{upstream}..HEAD"])
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -152,11 +184,26 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
         path: root,
         branch,
         is_merging,
+        is_rebasing,
         changes_count,
         ahead_count,
+        stashes_count,
+        tags_count,
         conflicts,
         branches,
     })
+}
+
+fn check_is_rebasing(repo_path: &str) -> bool {
+    for marker in ["rebase-merge", "rebase-apply"] {
+        if let Ok(rel) = run_git(repo_path, &["rev-parse", "--git-path", marker]) {
+            let p = Path::new(repo_path).join(rel.trim());
+            if p.exists() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn list_branches(repo_path: &str) -> Result<Vec<BranchEntry>, String> {
@@ -273,35 +320,50 @@ pub fn commit_changes(
     files: &[String],
     message: &str,
     push: bool,
+    amend: bool,
 ) -> Result<CommitResult, String> {
     let trimmed_msg = message.trim();
     if trimmed_msg.is_empty() {
         return Err("Commit message cannot be empty".to_string());
     }
-    if files.is_empty() {
+    if !amend && files.is_empty() {
         return Err("No files selected to commit".to_string());
     }
 
-    // Stage selected files (works for modified, untracked, and deleted files)
-    let mut add_args: Vec<&str> = vec!["add", "--"];
-    for f in files {
-        add_args.push(f.as_str());
+    if !files.is_empty() {
+        let mut add_args: Vec<&str> = vec!["add", "--"];
+        for f in files {
+            add_args.push(f.as_str());
+        }
+        run_git(repo_path, &add_args)?;
     }
-    run_git(repo_path, &add_args)?;
 
-    // Commit specifically the selected files
-    let mut commit_args: Vec<&str> = vec!["commit", "-m", trimmed_msg, "--"];
-    for f in files {
-        commit_args.push(f.as_str());
+    if amend {
+        let mut commit_args: Vec<&str> = vec!["commit", "--amend", "-m", trimmed_msg];
+        if !files.is_empty() {
+            commit_args.push("--");
+            for f in files {
+                commit_args.push(f.as_str());
+            }
+        }
+        run_git(repo_path, &commit_args)?;
+    } else {
+        let mut commit_args: Vec<&str> = vec!["commit", "-m", trimmed_msg, "--"];
+        for f in files {
+            commit_args.push(f.as_str());
+        }
+        run_git(repo_path, &commit_args)?;
     }
-    run_git(repo_path, &commit_args)?;
 
-    let mut summary = format!("Committed {} file(s)", files.len());
+    let mut summary = if amend {
+        "Amended last commit".to_string()
+    } else {
+        format!("Committed {} file(s)", files.len())
+    };
 
     if push {
         let push_res = run_git(repo_path, &["push"]);
         if let Err(err) = push_res {
-            // If branch has no upstream yet, retry with -u origin <branch>
             if err.contains("has no upstream branch") || err.contains("set-upstream") {
                 let branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])?
                     .trim()
@@ -312,7 +374,11 @@ pub fn commit_changes(
                 return Err(format!("Committed locally, but push failed: {err}"));
             }
         } else {
-            summary = format!("Committed & pushed {} file(s)", files.len());
+            summary = if amend {
+                "Amended & pushed commit".to_string()
+            } else {
+                format!("Committed & pushed {} file(s)", files.len())
+            };
         }
     }
 
@@ -321,6 +387,11 @@ pub fn commit_changes(
         message: summary,
         repo,
     })
+}
+
+pub fn get_last_commit_message(repo_path: &str) -> Result<String, String> {
+    let out = run_git(repo_path, &["log", "-1", "--pretty=%B"])?;
+    Ok(out.trim().to_string())
 }
 
 pub fn push_current_branch(repo_path: &str) -> Result<CommitResult, String> {
@@ -342,6 +413,57 @@ pub fn push_current_branch(repo_path: &str) -> Result<CommitResult, String> {
         message: format!("Pushed '{branch}' to remote"),
         repo,
     })
+}
+
+pub fn create_branch(
+    repo_path: &str,
+    name: &str,
+    base_ref: Option<&str>,
+    checkout: bool,
+) -> Result<RepoInfo, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Branch name cannot be empty".to_string());
+    }
+
+    let base = base_ref.map(|s| s.trim()).filter(|s| !s.is_empty());
+    if checkout {
+        match base {
+            Some(b) => run_git(repo_path, &["checkout", "-b", trimmed, b])?,
+            None => run_git(repo_path, &["checkout", "-b", trimmed])?,
+        };
+    } else {
+        match base {
+            Some(b) => run_git(repo_path, &["branch", trimmed, b])?,
+            None => run_git(repo_path, &["branch", trimmed])?,
+        };
+    }
+
+    inspect_repo(repo_path)
+}
+
+pub fn checkout_branch(
+    repo_path: &str,
+    branch: &str,
+    is_remote: bool,
+) -> Result<RepoInfo, String> {
+    if is_remote {
+        if let Some((_, local_name)) = branch.split_once('/') {
+            // If local branch already exists, switch to it; otherwise track remote
+            let local_ref = format!("refs/heads/{local_name}");
+            if run_git(repo_path, &["show-ref", "--verify", "--quiet", &local_ref]).is_ok() {
+                run_git(repo_path, &["checkout", local_name])?;
+            } else {
+                run_git(repo_path, &["checkout", "--track", branch])?;
+            }
+        } else {
+            run_git(repo_path, &["checkout", branch])?;
+        }
+    } else {
+        run_git(repo_path, &["checkout", branch])?;
+    }
+
+    inspect_repo(repo_path)
 }
 
 pub fn discard_file_changes(
@@ -473,10 +595,48 @@ pub fn get_commit_files(repo_path: &str, commit_hash: &str) -> Result<Vec<Change
             "--name-status",
             "--pretty=format:",
             "--first-parent",
+            "-m",
             commit_hash,
         ],
     )?;
     Ok(parse_name_status(&output))
+}
+
+pub fn compare_commits(
+    repo_path: &str,
+    base_hash: &str,
+    target_hash: &str,
+) -> Result<Vec<ChangedFile>, String> {
+    let output = run_git(repo_path, &["diff", "--name-status", base_hash, target_hash])?;
+    Ok(parse_name_status(&output))
+}
+
+pub fn get_commits_file_diff(
+    repo_path: &str,
+    base_hash: &str,
+    target_hash: &str,
+    file_path: &str,
+    old_path: Option<&str>,
+) -> Result<TwoWayDiffData, String> {
+    let left_path = old_path.unwrap_or(file_path);
+    let left_content = normalize_newlines(&run_git_optional(
+        repo_path,
+        &["show", &format!("{base_hash}:{left_path}")],
+    ));
+    let right_content = normalize_newlines(&run_git_optional(
+        repo_path,
+        &["show", &format!("{target_hash}:{file_path}")],
+    ));
+    let s1 = &base_hash[..base_hash.len().min(7)];
+    let s2 = &target_hash[..target_hash.len().min(7)];
+
+    Ok(compute_two_way_diff(
+        file_path.to_string(),
+        s1.to_string(),
+        s2.to_string(),
+        left_content,
+        right_content,
+    ))
 }
 
 pub fn get_commit_file_diff(
@@ -749,6 +909,338 @@ pub fn complete_merge(repo_path: &str, message: Option<&str>) -> Result<RepoInfo
 pub fn abort_merge(repo_path: &str) -> Result<RepoInfo, String> {
     run_git(repo_path, &["merge", "--abort"])?;
     inspect_repo(repo_path)
+}
+
+pub fn delete_branch(repo_path: &str, branch: &str, force: bool) -> Result<RepoInfo, String> {
+    let flag = if force { "-D" } else { "-d" };
+    run_git(repo_path, &["branch", flag, branch])?;
+    inspect_repo(repo_path)
+}
+
+pub fn rename_branch(repo_path: &str, old_name: &str, new_name: &str) -> Result<RepoInfo, String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("New branch name cannot be empty".to_string());
+    }
+    run_git(repo_path, &["branch", "-m", old_name, trimmed])?;
+    inspect_repo(repo_path)
+}
+
+pub fn list_stashes(repo_path: &str) -> Result<Vec<StashEntry>, String> {
+    let output = run_git(
+        repo_path,
+        &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"],
+    )?;
+    let mut entries = Vec::new();
+    for (idx, line) in output.lines().enumerate() {
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        entries.push(StashEntry {
+            index: idx,
+            reference: parts[0].to_string(),
+            message: parts[1].to_string(),
+            date: parts[2].to_string(),
+        });
+    }
+    Ok(entries)
+}
+
+pub fn stash_save(
+    repo_path: &str,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> Result<RepoInfo, String> {
+    let mut args = vec!["stash", "push"];
+    if include_untracked {
+        args.push("-u");
+    }
+    let trimmed = message.map(|m| m.trim()).filter(|m| !m.is_empty());
+    if let Some(m) = trimmed {
+        args.push("-m");
+        args.push(m);
+    }
+    run_git(repo_path, &args)?;
+    inspect_repo(repo_path)
+}
+
+pub fn stash_apply(repo_path: &str, reference: &str, pop: bool) -> Result<MergeResult, String> {
+    let sub = if pop { "pop" } else { "apply" };
+    let output = git_command(repo_path)
+        .args(["stash", sub, reference])
+        .output()
+        .map_err(|e| format!("Failed to run git stash {sub}: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (true, true) => String::new(),
+    };
+    let repo = inspect_repo(repo_path)?;
+
+    if output.status.success() {
+        return Ok(MergeResult {
+            status: "merged".to_string(),
+            message: format!("Stash {sub} succeeded ({reference})"),
+            repo,
+        });
+    }
+    if !repo.conflicts.is_empty() {
+        return Ok(MergeResult {
+            status: "conflicts".to_string(),
+            message: format!("Stash {sub} produced {} conflict(s)", repo.conflicts.len()),
+            repo,
+        });
+    }
+    Err(if combined.is_empty() {
+        format!("git stash {sub} failed")
+    } else {
+        combined
+    })
+}
+
+pub fn stash_drop(repo_path: &str, reference: &str) -> Result<RepoInfo, String> {
+    run_git(repo_path, &["stash", "drop", reference])?;
+    inspect_repo(repo_path)
+}
+
+pub fn list_tags(repo_path: &str) -> Result<Vec<TagEntry>, String> {
+    let format = "%(refname:short)\t%(objectname:short)\t%(creatordate:relative)\t%(contents:subject)";
+    let output = run_git(
+        repo_path,
+        &[
+            "for-each-ref",
+            "--sort=-creatordate",
+            &format!("--format={format}"),
+            "refs/tags",
+        ],
+    )?;
+    let mut tags = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.splitn(4, '\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        tags.push(TagEntry {
+            name: parts[0].to_string(),
+            commit_hash: parts[1].to_string(),
+            date: parts[2].to_string(),
+            subject: parts[3].to_string(),
+        });
+    }
+    Ok(tags)
+}
+
+pub fn create_tag(
+    repo_path: &str,
+    name: &str,
+    target: Option<&str>,
+    message: Option<&str>,
+) -> Result<RepoInfo, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Tag name cannot be empty".to_string());
+    }
+    let msg = message.map(|m| m.trim()).filter(|m| !m.is_empty());
+    let tgt = target.map(|t| t.trim()).filter(|t| !t.is_empty());
+
+    let mut args = vec!["tag"];
+    if let Some(m) = msg {
+        args.push("-a");
+        args.push(trimmed);
+        args.push("-m");
+        args.push(m);
+    } else {
+        args.push(trimmed);
+    }
+    if let Some(t) = tgt {
+        args.push(t);
+    }
+    run_git(repo_path, &args)?;
+    inspect_repo(repo_path)
+}
+
+pub fn delete_tag(repo_path: &str, name: &str) -> Result<RepoInfo, String> {
+    run_git(repo_path, &["tag", "-d", name])?;
+    inspect_repo(repo_path)
+}
+
+fn run_conflict_capable_git(
+    repo_path: &str,
+    args: &[&str],
+    extra_envs: &[(&str, &str)],
+    ok_msg: String,
+    conflict_prefix: &str,
+) -> Result<MergeResult, String> {
+    let mut cmd = git_command(repo_path);
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to run git {:?}: {e}", args))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (true, true) => String::new(),
+    };
+
+    let repo = inspect_repo(repo_path)?;
+    if output.status.success() {
+        return Ok(MergeResult {
+            status: "merged".to_string(),
+            message: ok_msg,
+            repo,
+        });
+    }
+    if !repo.conflicts.is_empty() || repo.is_merging || repo.is_rebasing {
+        return Ok(MergeResult {
+            status: "conflicts".to_string(),
+            message: format!("{conflict_prefix} ({} conflict(s))", repo.conflicts.len()),
+            repo,
+        });
+    }
+    Err(if combined.is_empty() {
+        format!("git {:?} failed", args)
+    } else {
+        combined
+    })
+}
+
+pub fn cherry_pick_commit(repo_path: &str, commit_hash: &str) -> Result<MergeResult, String> {
+    let short = &commit_hash[..commit_hash.len().min(7)];
+    run_conflict_capable_git(
+        repo_path,
+        &["cherry-pick", commit_hash],
+        &[],
+        format!("Cherry-picked {short}"),
+        &format!("Cherry-pick {short} produced conflicts"),
+    )
+}
+
+pub fn revert_commit(repo_path: &str, commit_hash: &str) -> Result<MergeResult, String> {
+    let short = &commit_hash[..commit_hash.len().min(7)];
+    run_conflict_capable_git(
+        repo_path,
+        &["revert", "--no-edit", commit_hash],
+        &[],
+        format!("Reverted {short}"),
+        &format!("Revert {short} produced conflicts"),
+    )
+}
+
+pub fn reset_to_commit(
+    repo_path: &str,
+    commit_hash: &str,
+    mode: &str,
+) -> Result<RepoInfo, String> {
+    let flag = match mode {
+        "soft" => "--soft",
+        "mixed" => "--mixed",
+        "hard" => "--hard",
+        other => return Err(format!("Unsupported reset mode: {other}")),
+    };
+    run_git(repo_path, &["reset", flag, commit_hash])?;
+    inspect_repo(repo_path)
+}
+
+pub fn rebase_branch(repo_path: &str, onto_ref: &str) -> Result<MergeResult, String> {
+    run_conflict_capable_git(
+        repo_path,
+        &["rebase", onto_ref],
+        &[("GIT_EDITOR", "true")],
+        format!("Rebased current branch onto '{onto_ref}'"),
+        &format!("Rebase onto '{onto_ref}' paused on conflicts"),
+    )
+}
+
+pub fn continue_rebase(repo_path: &str) -> Result<MergeResult, String> {
+    let conflicts = list_conflict_files(repo_path)?;
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "There are still {} unresolved conflict(s)",
+            conflicts.len()
+        ));
+    }
+    run_conflict_capable_git(
+        repo_path,
+        &["rebase", "--continue"],
+        &[("GIT_EDITOR", "true")],
+        "Rebase completed".to_string(),
+        "Rebase paused on next conflict",
+    )
+}
+
+pub fn abort_rebase(repo_path: &str) -> Result<RepoInfo, String> {
+    run_git(repo_path, &["rebase", "--abort"])?;
+    inspect_repo(repo_path)
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn run_interactive_rebase(
+    repo_path: &str,
+    base_hash: &str,
+    items: &[RebasePlanItem],
+) -> Result<MergeResult, String> {
+    if items.is_empty() {
+        return Err("Rebase plan is empty".to_string());
+    }
+
+    let mut todo_lines = Vec::new();
+    for item in items {
+        match item.action.as_str() {
+            "drop" => {
+                todo_lines.push(format!("drop {}", item.hash));
+            }
+            "reword" => {
+                todo_lines.push(format!("pick {}", item.hash));
+                if let Some(msg) = item.new_message.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    todo_lines.push(format!("exec git commit --amend -m {}", shell_single_quote(msg)));
+                }
+            }
+            "squash" => {
+                todo_lines.push(format!("squash {}", item.hash));
+            }
+            "fixup" => {
+                todo_lines.push(format!("fixup {}", item.hash));
+            }
+            _ => {
+                todo_lines.push(format!("pick {}", item.hash));
+            }
+        }
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let todo_path = std::env::temp_dir().join(format!("gitmerged-rebase-todo-{stamp}.txt"));
+    fs::write(&todo_path, format!("{}\n", todo_lines.join("\n")))
+        .map_err(|e| format!("Failed to write rebase plan: {e}"))?;
+
+    let seq_editor = format!("cp {}", shell_single_quote(&todo_path.to_string_lossy()));
+    let res = run_conflict_capable_git(
+        repo_path,
+        &["rebase", "-i", base_hash],
+        &[("GIT_SEQUENCE_EDITOR", &seq_editor), ("GIT_EDITOR", "true")],
+        "Interactive rebase completed".to_string(),
+        "Interactive rebase paused on conflicts",
+    );
+
+    let _ = fs::remove_file(&todo_path);
+    res
 }
 
 pub fn read_three_stages(

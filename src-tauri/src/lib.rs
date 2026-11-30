@@ -3,11 +3,16 @@ mod git;
 
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
-    abort_merge, commit_changes, compare_branches, complete_merge, discard_file_changes,
-    fetch_repo, get_branch_file_diff, get_commit_file_diff, get_commit_files, get_git_log,
-    get_working_file_diff, inspect_repo, list_working_changes, merge_branch, pull_branch,
-    push_current_branch, read_three_stages, save_and_stage, BranchCompareData, ChangedFile,
-    CommitEntry, CommitResult, MergeResult, RepoInfo, WorkingChangeEntry,
+    abort_merge, abort_rebase, checkout_branch, cherry_pick_commit, commit_changes,
+    compare_branches, compare_commits, complete_merge, continue_rebase, create_branch, create_tag,
+    delete_branch, delete_tag, discard_file_changes, fetch_repo, get_branch_file_diff,
+    get_commit_file_diff, get_commit_files, get_commits_file_diff, get_git_log,
+    get_last_commit_message, get_working_file_diff, inspect_repo, list_stashes, list_tags,
+    list_working_changes, merge_branch, pull_branch, push_current_branch, read_three_stages,
+    rebase_branch, rename_branch, reset_to_commit, revert_commit, run_interactive_rebase,
+    save_and_stage, stash_apply, stash_drop, stash_save, BranchCompareData, ChangedFile,
+    CommitEntry, CommitResult, MergeResult, RebasePlanItem, RepoInfo, StashEntry, TagEntry,
+    WorkingChangeEntry,
 };
 
 #[tauri::command]
@@ -23,6 +28,31 @@ fn refresh_repo(repo_path: String) -> Result<RepoInfo, String> {
 #[tauri::command]
 async fn fetch_repo_cmd(repo_path: String) -> Result<RepoInfo, String> {
     tauri::async_runtime::spawn_blocking(move || fetch_repo(&repo_path))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn create_branch_cmd(
+    repo_path: String,
+    name: String,
+    base_ref: Option<String>,
+    checkout: bool,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        create_branch(&repo_path, &name, base_ref.as_deref(), checkout)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn checkout_branch_cmd(
+    repo_path: String,
+    branch: String,
+    is_remote: bool,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || checkout_branch(&repo_path, &branch, is_remote))
         .await
         .map_err(|e| format!("Task join error: {e}"))?
 }
@@ -120,10 +150,187 @@ async fn commit_changes_cmd(
     files: Vec<String>,
     message: String,
     push: bool,
+    amend: Option<bool>,
 ) -> Result<CommitResult, String> {
-    tauri::async_runtime::spawn_blocking(move || commit_changes(&repo_path, &files, &message, push))
+    tauri::async_runtime::spawn_blocking(move || {
+        commit_changes(&repo_path, &files, &message, push, amend.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn last_commit_message(repo_path: String) -> Result<String, String> {
+    get_last_commit_message(&repo_path)
+}
+
+#[tauri::command]
+async fn delete_branch_cmd(
+    repo_path: String,
+    branch: String,
+    force: bool,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_branch(&repo_path, &branch, force))
         .await
         .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn rename_branch_cmd(
+    repo_path: String,
+    old_name: String,
+    new_name: String,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || rename_branch(&repo_path, &old_name, &new_name))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn stash_list(repo_path: String) -> Result<Vec<StashEntry>, String> {
+    list_stashes(&repo_path)
+}
+
+#[tauri::command]
+async fn stash_save_cmd(
+    repo_path: String,
+    message: Option<String>,
+    include_untracked: bool,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        stash_save(&repo_path, message.as_deref(), include_untracked)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn stash_apply_cmd(
+    repo_path: String,
+    reference: String,
+    pop: bool,
+) -> Result<MergeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || stash_apply(&repo_path, &reference, pop))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn stash_drop_cmd(repo_path: String, reference: String) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || stash_drop(&repo_path, &reference))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn tag_list(repo_path: String) -> Result<Vec<TagEntry>, String> {
+    list_tags(&repo_path)
+}
+
+#[tauri::command]
+async fn create_tag_cmd(
+    repo_path: String,
+    name: String,
+    target: Option<String>,
+    message: Option<String>,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        create_tag(&repo_path, &name, target.as_deref(), message.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_tag_cmd(repo_path: String, name: String) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_tag(&repo_path, &name))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn commits_compare(
+    repo_path: String,
+    base_hash: String,
+    target_hash: String,
+) -> Result<Vec<ChangedFile>, String> {
+    compare_commits(&repo_path, &base_hash, &target_hash)
+}
+
+#[tauri::command]
+fn commits_file_diff(
+    repo_path: String,
+    base_hash: String,
+    target_hash: String,
+    file_path: String,
+    old_path: Option<String>,
+) -> Result<TwoWayDiffData, String> {
+    get_commits_file_diff(
+        &repo_path,
+        &base_hash,
+        &target_hash,
+        &file_path,
+        old_path.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn cherry_pick_cmd(repo_path: String, commit_hash: String) -> Result<MergeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || cherry_pick_commit(&repo_path, &commit_hash))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn revert_commit_cmd(repo_path: String, commit_hash: String) -> Result<MergeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || revert_commit(&repo_path, &commit_hash))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn reset_commit_cmd(
+    repo_path: String,
+    commit_hash: String,
+    mode: String,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || reset_to_commit(&repo_path, &commit_hash, &mode))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn rebase_branch_cmd(repo_path: String, onto_ref: String) -> Result<MergeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || rebase_branch(&repo_path, &onto_ref))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn continue_rebase_cmd(repo_path: String) -> Result<MergeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || continue_rebase(&repo_path))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn abort_rebase_cmd(repo_path: String) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || abort_rebase(&repo_path))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn interactive_rebase_cmd(
+    repo_path: String,
+    base_hash: String,
+    items: Vec<RebasePlanItem>,
+) -> Result<MergeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_interactive_rebase(&repo_path, &base_hash, &items)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -165,6 +372,8 @@ pub fn run() {
             fetch_repo_cmd,
             pull_branch_cmd,
             push_branch_cmd,
+            create_branch_cmd,
+            checkout_branch_cmd,
             git_log,
             commit_files,
             commit_file_diff,
@@ -176,7 +385,26 @@ pub fn run() {
             working_changes,
             working_file_diff,
             commit_changes_cmd,
+            last_commit_message,
             discard_file_cmd,
+            delete_branch_cmd,
+            rename_branch_cmd,
+            stash_list,
+            stash_save_cmd,
+            stash_apply_cmd,
+            stash_drop_cmd,
+            tag_list,
+            create_tag_cmd,
+            delete_tag_cmd,
+            commits_compare,
+            commits_file_diff,
+            cherry_pick_cmd,
+            revert_commit_cmd,
+            reset_commit_cmd,
+            rebase_branch_cmd,
+            continue_rebase_cmd,
+            abort_rebase_cmd,
+            interactive_rebase_cmd,
             load_conflict_file,
             save_resolved_file,
         ])

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use similar::{DiffOp, TextDiff};
+use similar::{ChangeTag, DiffOp, TextDiff};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -46,6 +46,15 @@ pub struct DiffRange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InlineSpan {
+    pub line: usize,
+    pub from_col: usize,
+    pub to_col: usize,
+    pub kind: String, // "added" | "deleted"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TwoWayDiffData {
     pub file_path: String,
     pub left_label: String,
@@ -54,6 +63,12 @@ pub struct TwoWayDiffData {
     pub right_content: String,
     pub left_ranges: Vec<DiffRange>,
     pub right_ranges: Vec<DiffRange>,
+    pub left_inline: Vec<InlineSpan>,
+    pub right_inline: Vec<InlineSpan>,
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
 }
 
 pub fn compute_two_way_diff(
@@ -69,6 +84,8 @@ pub fn compute_two_way_diff(
 
     let mut left_ranges = Vec::new();
     let mut right_ranges = Vec::new();
+    let mut left_inline = Vec::new();
+    let mut right_inline = Vec::new();
 
     for op in diff.ops() {
         match *op {
@@ -111,6 +128,50 @@ pub fn compute_two_way_diff(
                     end_line: new_index + new_len,
                     kind: "modified".to_string(),
                 });
+
+                // Compute word-level inline highlights for paired replaced lines
+                let paired = old_len.min(new_len).min(200);
+                for k in 0..paired {
+                    let l_line = left_lines[old_index + k];
+                    let r_line = right_lines[new_index + k];
+                    if l_line.len() > 2000 || r_line.len() > 2000 {
+                        continue;
+                    }
+                    let word_diff = TextDiff::from_words(l_line, r_line);
+                    let mut l_col = 0usize;
+                    let mut r_col = 0usize;
+                    for change in word_diff.iter_all_changes() {
+                        let wlen = utf16_len(change.value());
+                        match change.tag() {
+                            ChangeTag::Equal => {
+                                l_col += wlen;
+                                r_col += wlen;
+                            }
+                            ChangeTag::Delete => {
+                                if wlen > 0 {
+                                    left_inline.push(InlineSpan {
+                                        line: old_index + k,
+                                        from_col: l_col,
+                                        to_col: l_col + wlen,
+                                        kind: "deleted".to_string(),
+                                    });
+                                }
+                                l_col += wlen;
+                            }
+                            ChangeTag::Insert => {
+                                if wlen > 0 {
+                                    right_inline.push(InlineSpan {
+                                        line: new_index + k,
+                                        from_col: r_col,
+                                        to_col: r_col + wlen,
+                                        kind: "added".to_string(),
+                                    });
+                                }
+                                r_col += wlen;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -123,6 +184,8 @@ pub fn compute_two_way_diff(
         right_content,
         left_ranges,
         right_ranges,
+        left_inline,
+        right_inline,
     }
 }
 

@@ -21,6 +21,15 @@ JetBrains IDE（以及独立版 [Rebased](https://github.com/DetachHead/rebased)
 - **Git Integration**: Open any local Git repository, inspect unmerged files, save resolved content, and stage with `git add`.
 - **Built-in 3-Way Demo**: Try the merge workflow immediately without setting up a conflicted repository.
 
+## Installation
+
+Download the latest installer for macOS (Apple Silicon / Intel) or Windows from the [Releases](https://github.com/destinym/gitmerged/releases) page.
+
+> **macOS 首次打开提示**：由于目前尚未进行 Apple 公证，如果安装后提示「已损坏，无法打开」或「无法验证开发者」，在将应用拖入 `Applications` 后执行以下命令即可：
+> ```bash
+> xattr -cr /Applications/GitMerged.app
+> ```
+
 ## Development
 
 ```bash

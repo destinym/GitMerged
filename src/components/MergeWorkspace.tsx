@@ -218,6 +218,32 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
   );
 
   const activeHunk = data.hunks.find((h) => h.id === activeHunkId) ?? null;
+  const LINE_HEIGHT = 20.15;
+
+  const hunkBandColor = (h: MergeHunk) => {
+    const resolved = (choices[h.id] ?? "unresolved") !== "unresolved";
+    if (resolved) return "rgba(73, 156, 84, 0.22)";
+    if (h.kind === "conflict") return "rgba(224, 85, 97, 0.34)";
+    if (h.kind === "oursOnly") return "rgba(53, 116, 240, 0.28)";
+    if (h.kind === "theirsOnly") return "rgba(73, 156, 84, 0.28)";
+    return "rgba(140, 145, 155, 0.2)";
+  };
+
+  const renderConnectorRibbon = (
+    fromStart: number,
+    fromEnd: number,
+    toStart: number,
+    toEnd: number,
+    color: string,
+    key: string
+  ) => {
+    const y1 = fromStart * LINE_HEIGHT - scrollTop + 4;
+    const y2 = Math.max(fromStart + 1, fromEnd) * LINE_HEIGHT - scrollTop + 4;
+    const y3 = toStart * LINE_HEIGHT - scrollTop + 4;
+    const y4 = Math.max(toStart + 1, toEnd) * LINE_HEIGHT - scrollTop + 4;
+    const d = `M 0 ${y1} C 12 ${y1}, 12 ${y3}, 24 ${y3} L 24 ${y4} C 12 ${y4}, 12 ${y2}, 0 ${y2} Z`;
+    return <path key={key} d={d} fill={color} />;
+  };
 
   return (
     <div className="merge-workspace">
@@ -316,7 +342,7 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
         </div>
       )}
 
-      {/* 3-Pane Editor: Local | Result | Remote */}
+      {/* 3-Pane Editor: Local | Connector | Result | Connector | Remote */}
       <div className="three-pane-grid">
         <div className="pane">
           <div className="pane-header pane-ours">{t("merge.paneOurs")}</div>
@@ -328,6 +354,23 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
             scrollTop={scrollTop}
             onScroll={setScrollTop}
           />
+        </div>
+
+        <div className="connector-gutter" aria-hidden="true">
+          <div className="connector-header" />
+          <svg className="connector-svg">
+            {data.hunks.map((h) => {
+              const r = resultRanges.get(h.id) ?? { start: h.baseStart, end: h.baseEnd };
+              return renderConnectorRibbon(
+                h.oursStart,
+                h.oursEnd,
+                r.start,
+                r.end,
+                hunkBandColor(h),
+                `l-${h.id}`
+              );
+            })}
+          </svg>
         </div>
 
         <div className="pane pane-center">
@@ -343,6 +386,23 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
             onScroll={setScrollTop}
             onChange={setManualText}
           />
+        </div>
+
+        <div className="connector-gutter" aria-hidden="true">
+          <div className="connector-header" />
+          <svg className="connector-svg">
+            {data.hunks.map((h) => {
+              const r = resultRanges.get(h.id) ?? { start: h.baseStart, end: h.baseEnd };
+              return renderConnectorRibbon(
+                r.start,
+                r.end,
+                h.theirsStart,
+                h.theirsEnd,
+                hunkBandColor(h),
+                `r-${h.id}`
+              );
+            })}
+          </svg>
         </div>
 
         <div className="pane">

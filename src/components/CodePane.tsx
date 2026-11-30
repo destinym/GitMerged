@@ -17,18 +17,30 @@ export interface LineHighlight {
   className: string;
 }
 
+export interface InlineHighlight {
+  line: number; // 0-based
+  fromCol: number;
+  toCol: number;
+  className: string;
+}
+
 interface CodePaneProps {
   value: string;
   filePath: string;
   readOnly?: boolean;
   highlights: LineHighlight[];
+  inlineHighlights?: InlineHighlight[];
   scrollTop?: number;
   onScroll?: (scrollTop: number) => void;
   onChange?: (nextValue: string) => void;
 }
 
-function buildLineDecorations(doc: EditorState["doc"], highlights: LineHighlight[]) {
-  const builder = new RangeSetBuilder<Decoration>();
+function buildDecorations(
+  doc: EditorState["doc"],
+  highlights: LineHighlight[],
+  inlineHighlights: InlineHighlight[] = []
+) {
+  const entries: Array<{ from: number; to: number; deco: Decoration }> = [];
   const lineClasses = new Map<number, string>();
 
   for (const h of highlights) {
@@ -39,12 +51,27 @@ function buildLineDecorations(doc: EditorState["doc"], highlights: LineHighlight
     }
   }
 
-  const sortedLines = Array.from(lineClasses.keys()).sort((a, b) => a - b);
-  for (const ln of sortedLines) {
+  for (const [ln, cls] of lineClasses.entries()) {
     const line = doc.line(ln + 1);
-    builder.add(line.from, line.from, Decoration.line({ class: lineClasses.get(ln)! }));
+    entries.push({ from: line.from, to: line.from, deco: Decoration.line({ class: cls }) });
   }
 
+  for (const ih of inlineHighlights) {
+    if (ih.line < 0 || ih.line >= doc.lines) continue;
+    const line = doc.line(ih.line + 1);
+    const from = Math.min(line.to, line.from + Math.max(0, ih.fromCol));
+    const to = Math.min(line.to, line.from + Math.max(ih.fromCol, ih.toCol));
+    if (to > from) {
+      entries.push({ from, to, deco: Decoration.mark({ class: ih.className }) });
+    }
+  }
+
+  entries.sort((a, b) => a.from - b.from || a.to - b.to);
+
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const e of entries) {
+    builder.add(e.from, e.to, e.deco);
+  }
   return builder.finish();
 }
 
@@ -53,6 +80,7 @@ export function CodePane({
   filePath,
   readOnly = false,
   highlights,
+  inlineHighlights = [],
   scrollTop,
   onScroll,
   onChange,
@@ -86,7 +114,9 @@ export function CodePane({
           color: "#60636a",
         },
       }),
-      EditorView.decorations.of((view) => buildLineDecorations(view.state.doc, highlights)),
+      EditorView.decorations.of((view) =>
+        buildDecorations(view.state.doc, highlights, inlineHighlights)
+      ),
       EditorView.domEventHandlers({
         scroll: (_e, view) => {
           if (isSyncingScroll.current) return;
@@ -118,7 +148,7 @@ export function CodePane({
       viewRef.current = null;
     };
     // Rebuild editor when switching file or highlight set changes
-  }, [filePath, readOnly, highlights]);
+  }, [filePath, readOnly, highlights, inlineHighlights]);
 
   // Sync external value changes (e.g. Magic Wand or hunk acceptance)
   useEffect(() => {

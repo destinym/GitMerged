@@ -21,6 +21,9 @@ import {
   ChevronDown,
   Check,
   X,
+  Plus,
+  Pencil,
+  Trash2,
 } from "lucide-react";
 import type {
   BranchEntry,
@@ -34,6 +37,7 @@ import { GitLogView } from "./components/GitLogView";
 import { BranchCompareView } from "./components/BranchCompareView";
 import { BranchTree } from "./components/BranchTree";
 import { CommitView } from "./components/CommitView";
+import { StashTagsPanel } from "./components/StashTagsPanel";
 import { useI18n } from "./i18n";
 
 type ActiveTab = "log" | "commit" | "compare" | "merge";
@@ -80,6 +84,13 @@ export function App() {
   const [pushing, setPushing] = useState(false);
   const [mergingTarget, setMergingTarget] = useState<string | null>(null);
   const [completingMerge, setCompletingMerge] = useState(false);
+  const [newBranchModal, setNewBranchModal] = useState<{ baseRef: string } | null>(null);
+  const [newBranchName, setNewBranchName] = useState("");
+  const [checkoutNewBranch, setCheckoutNewBranch] = useState(true);
+  const [creatingBranch, setCreatingBranch] = useState(false);
+  const [renameModal, setRenameModal] = useState<{ oldName: string; newName: string } | null>(
+    null
+  );
   const [refreshToken, setRefreshToken] = useState(0);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -261,6 +272,195 @@ export function App() {
       setPushing(false);
     }
   };
+
+  const openNewBranchDialog = (baseRef: string) => {
+    setContextMenu(null);
+    setRepoMenuOpen(false);
+    setNewBranchName("");
+    setCheckoutNewBranch(true);
+    setNewBranchModal({ baseRef });
+  };
+
+  const handleCreateBranch = async () => {
+    if (!repo || !newBranchModal || !newBranchName.trim() || creatingBranch) return;
+    setError(null);
+    setNotice(null);
+    setCreatingBranch(true);
+    try {
+      const createdName = newBranchName.trim();
+      const info = await invoke<RepoInfo>("create_branch_cmd", {
+        repoPath: repo.path,
+        name: createdName,
+        baseRef: newBranchModal.baseRef,
+        checkout: checkoutNewBranch,
+      });
+      setRepo(info);
+      setNewBranchModal(null);
+      setNewBranchName("");
+      bumpRefresh();
+      setNotice(t("notice.branchCreated", { branch: createdName }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCreatingBranch(false);
+    }
+  };
+
+  const handleCheckoutBranch = async (branch: BranchEntry) => {
+    if (!repo) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const info = await invoke<RepoInfo>("checkout_branch_cmd", {
+        repoPath: repo.path,
+        branch: branch.name,
+        isRemote: branch.isRemote,
+      });
+      setRepo(info);
+      bumpRefresh();
+      setNotice(t("notice.branchCheckedOut", { branch: info.branch }));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleRenameBranch = async () => {
+    if (!repo || !renameModal || !renameModal.newName.trim()) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const nextName = renameModal.newName.trim();
+      const info = await invoke<RepoInfo>("rename_branch_cmd", {
+        repoPath: repo.path,
+        oldName: renameModal.oldName,
+        newName: nextName,
+      });
+      setRepo(info);
+      setRenameModal(null);
+      bumpRefresh();
+      setNotice(t("notice.branchRenamed", { branch: nextName }));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleDeleteBranch = async (branchName: string, force: boolean) => {
+    if (!repo) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const info = await invoke<RepoInfo>("delete_branch_cmd", {
+        repoPath: repo.path,
+        branch: branchName,
+        force,
+      });
+      setRepo(info);
+      if (compareBranch === branchName) {
+        setCompareBranch(null);
+        setActiveTab("log");
+      }
+      bumpRefresh();
+      setNotice(t("notice.branchDeleted", { branch: branchName }));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const applyMergeResult = async (result: MergeResult) => {
+    setRepo(result.repo);
+    bumpRefresh();
+    if (result.status === "conflicts") {
+      setNotice(result.message);
+      if (result.repo.conflicts.length > 0) {
+        await selectConflictFile(result.repo.path, result.repo.conflicts[0].path);
+      }
+    } else {
+      setSelectedConflict(null);
+      setMergeData(null);
+      setNotice(result.message);
+      setActiveTab("log");
+    }
+  };
+
+  const handleRebaseOnto = async (ontoRef: string) => {
+    if (!repo) return;
+    setError(null);
+    setNotice(null);
+    setMergingTarget(ontoRef);
+    try {
+      const result = await invoke<MergeResult>("rebase_branch_cmd", {
+        repoPath: repo.path,
+        ontoRef,
+      });
+      await applyMergeResult(result);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setMergingTarget(null);
+    }
+  };
+
+  const handleContinueRebase = async () => {
+    if (!repo) return;
+    setError(null);
+    setNotice(null);
+    setCompletingMerge(true);
+    try {
+      const result = await invoke<MergeResult>("continue_rebase_cmd", {
+        repoPath: repo.path,
+      });
+      await applyMergeResult(result);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setCompletingMerge(false);
+    }
+  };
+
+  const handleAbortRebase = async () => {
+    if (!repo) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const info = await invoke<RepoInfo>("abort_rebase_cmd", { repoPath: repo.path });
+      setRepo(info);
+      setSelectedConflict(null);
+      setMergeData(null);
+      setActiveTab("log");
+      bumpRefresh();
+      setNotice(t("notice.rebaseAborted"));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  // Global JetBrains-style shortcuts: Cmd+K (Commit), Cmd+T (Pull), Cmd+Shift+K (Push)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || !repo) return;
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (isInput) return;
+
+      const key = e.key.toLowerCase();
+      if (key === "k" && e.shiftKey) {
+        e.preventDefault();
+        if (!pushing && !repo.isMerging && !repo.isRebasing) void handlePushBranch();
+      } else if (key === "k") {
+        e.preventDefault();
+        setActiveTab("commit");
+      } else if (key === "t") {
+        e.preventDefault();
+        if (!pullingTarget && !repo.isMerging && !repo.isRebasing) void handlePullBranch();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [repo, pushing, pullingTarget]);
 
   const selectConflictFile = async (repoPath: string, filePath: string) => {
     setError(null);
@@ -577,6 +777,30 @@ export function App() {
           </div>
         )}
 
+        {repo?.isRebasing && (
+          <div className="merging-banner">
+            <div className="merging-banner-title">
+              <GitMerge size={13} />
+              {repo.conflicts.length > 0
+                ? t("sidebar.rebasingConflicts", { count: repo.conflicts.length })
+                : t("sidebar.rebasingReady")}
+            </div>
+            <div className="merging-banner-actions">
+              <button
+                className="btn btn-primary btn-sm"
+                disabled={repo.conflicts.length > 0 || completingMerge}
+                onClick={handleContinueRebase}
+              >
+                <CheckCircle2 size={12} />
+                {t("sidebar.continueRebase")}
+              </button>
+              <button className="btn btn-danger btn-sm" onClick={handleAbortRebase}>
+                <XCircle size={12} /> {t("sidebar.abort")}
+              </button>
+            </div>
+          </div>
+        )}
+
         {repo && repo.conflicts.length > 0 && (
           <div className="conflict-section">
             <div className="section-label">
@@ -603,14 +827,24 @@ export function App() {
 
         {repo && (
           <div className="branch-section">
-            <div className="branch-search">
-              <Search size={12} />
-              <input
-                type="text"
-                placeholder={t("sidebar.filterBranches")}
-                value={branchQuery}
-                onChange={(e) => setBranchQuery(e.target.value)}
-              />
+            <div className="branch-search-row">
+              <div className="branch-search">
+                <Search size={12} />
+                <input
+                  type="text"
+                  placeholder={t("sidebar.filterBranches")}
+                  value={branchQuery}
+                  onChange={(e) => setBranchQuery(e.target.value)}
+                />
+              </div>
+              <button
+                className="btn-icon-square has-tooltip tooltip-right"
+                disabled={repo.isMerging}
+                onClick={() => openNewBranchDialog(repo.branch)}
+                data-tooltip={t("branch.newBtnHint")}
+              >
+                <Plus size={14} />
+              </button>
             </div>
 
             <div
@@ -625,6 +859,21 @@ export function App() {
                 activeCompareBranch={activeTab === "compare" ? compareBranch : null}
                 menuBranchName={contextMenu?.branch.name ?? null}
                 onOpenBranchMenu={openBranchMenu}
+              />
+              <StashTagsPanel
+                repoPath={repo.path}
+                stashesCount={repo.stashesCount}
+                tagsCount={repo.tagsCount}
+                refreshToken={refreshToken}
+                disabled={repo.isMerging || repo.isRebasing}
+                onRepoUpdated={(nextRepo, msg) => {
+                  setRepo(nextRepo);
+                  setError(null);
+                  if (msg) setNotice(msg);
+                  bumpRefresh();
+                }}
+                onMergeResult={applyMergeResult}
+                onError={(err) => setError(err)}
               />
             </div>
           </div>
@@ -740,6 +989,7 @@ export function App() {
                 </button>
               )}
               <div className="top-tabs-spacer" />
+              <span className="shortcuts-hint">{t("shortcuts.hint")}</span>
               <button
                 className="lang-btn has-tooltip tooltip-right"
                 onClick={toggleLocale}
@@ -756,6 +1006,15 @@ export function App() {
                   repoPath={repo.path}
                   branches={repo.branches}
                   refreshToken={refreshToken}
+                  disabled={repo.isMerging || repo.isRebasing}
+                  onRepoUpdated={(nextRepo, msg) => {
+                    setRepo(nextRepo);
+                    setError(null);
+                    if (msg) setNotice(msg);
+                    bumpRefresh();
+                  }}
+                  onMergeResult={applyMergeResult}
+                  onError={(err) => setError(err)}
                 />
               )}
 
@@ -803,6 +1062,30 @@ export function App() {
             <span>{contextMenu.branch.name}</span>
           </div>
 
+          <button
+            className="context-menu-item"
+            disabled={repo.isMerging}
+            onClick={() => openNewBranchDialog(contextMenu.branch.name)}
+          >
+            <Plus size={13} />
+            <span>{t("menu.newBranchFrom", { branch: contextMenu.branch.name })}</span>
+          </button>
+
+          {!contextMenu.branch.isCurrent && (
+            <button
+              className="context-menu-item"
+              disabled={repo.isMerging}
+              onClick={() => {
+                const target = contextMenu.branch;
+                setContextMenu(null);
+                void handleCheckoutBranch(target);
+              }}
+            >
+              <GitBranch size={13} />
+              <span>{t("menu.checkout", { branch: contextMenu.branch.name })}</span>
+            </button>
+          )}
+
           {!contextMenu.branch.isRemote && (
             <button
               className="context-menu-item"
@@ -840,7 +1123,7 @@ export function App() {
             <>
               <button
                 className="context-menu-item primary"
-                disabled={repo.isMerging || mergingTarget === contextMenu.branch.name}
+                disabled={repo.isMerging || repo.isRebasing || mergingTarget === contextMenu.branch.name}
                 onClick={() => {
                   const target = contextMenu.branch.name;
                   setContextMenu(null);
@@ -850,6 +1133,24 @@ export function App() {
                 <GitMerge size={13} />
                 <span>
                   {t("menu.mergeInto", {
+                    source: contextMenu.branch.name,
+                    target: repo.branch,
+                  })}
+                </span>
+              </button>
+
+              <button
+                className="context-menu-item"
+                disabled={repo.isMerging || repo.isRebasing || mergingTarget === contextMenu.branch.name}
+                onClick={() => {
+                  const target = contextMenu.branch.name;
+                  setContextMenu(null);
+                  void handleRebaseOnto(target);
+                }}
+              >
+                <GitMerge size={13} />
+                <span>
+                  {t("menu.rebaseOnto", {
                     source: contextMenu.branch.name,
                     target: repo.branch,
                   })}
@@ -872,6 +1173,50 @@ export function App() {
             </>
           )}
 
+          {!contextMenu.branch.isRemote && (
+            <button
+              className="context-menu-item"
+              disabled={repo.isMerging || repo.isRebasing}
+              onClick={() => {
+                const name = contextMenu.branch.name;
+                setContextMenu(null);
+                setRenameModal({ oldName: name, newName: name });
+              }}
+            >
+              <Pencil size={13} />
+              <span>{t("menu.renameBranch", { branch: contextMenu.branch.name })}</span>
+            </button>
+          )}
+
+          {!contextMenu.branch.isRemote && !contextMenu.branch.isCurrent && (
+            <>
+              <button
+                className="context-menu-item danger"
+                disabled={repo.isMerging || repo.isRebasing}
+                onClick={() => {
+                  const name = contextMenu.branch.name;
+                  setContextMenu(null);
+                  void handleDeleteBranch(name, false);
+                }}
+              >
+                <Trash2 size={13} />
+                <span>{t("menu.deleteBranch", { branch: contextMenu.branch.name })}</span>
+              </button>
+              <button
+                className="context-menu-item danger"
+                disabled={repo.isMerging || repo.isRebasing}
+                onClick={() => {
+                  const name = contextMenu.branch.name;
+                  setContextMenu(null);
+                  void handleDeleteBranch(name, true);
+                }}
+              >
+                <Trash2 size={13} />
+                <span>{t("menu.forceDeleteBranch", { branch: contextMenu.branch.name })}</span>
+              </button>
+            </>
+          )}
+
           <button
             className="context-menu-item"
             onClick={() => {
@@ -884,6 +1229,127 @@ export function App() {
             <Copy size={13} />
             <span>{t("menu.copyBranch")}</span>
           </button>
+        </div>
+      )}
+
+      {newBranchModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!creatingBranch) setNewBranchModal(null);
+          }}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <GitBranch size={14} />
+                <span>{t("branch.newTitle")}</span>
+              </div>
+              <button
+                className="icon-btn"
+                disabled={creatingBranch}
+                onClick={() => setNewBranchModal(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <div className="modal-field">
+                <span className="modal-label">{t("branch.baseLabel")}</span>
+                <code className="modal-base-pill">{newBranchModal.baseRef}</code>
+              </div>
+
+              <label className="modal-field">
+                <span className="modal-label">{t("branch.nameLabel")}</span>
+                <input
+                  className="modal-input"
+                  type="text"
+                  autoFocus
+                  placeholder={t("branch.namePlaceholder")}
+                  value={newBranchName}
+                  onChange={(e) => setNewBranchName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && newBranchName.trim()) {
+                      e.preventDefault();
+                      void handleCreateBranch();
+                    } else if (e.key === "Escape" && !creatingBranch) {
+                      setNewBranchModal(null);
+                    }
+                  }}
+                />
+              </label>
+
+              <label className="modal-checkbox">
+                <input
+                  type="checkbox"
+                  checked={checkoutNewBranch}
+                  onChange={(e) => setCheckoutNewBranch(e.target.checked)}
+                />
+                <span>{t("branch.checkoutAfter")}</span>
+              </label>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                className="btn"
+                disabled={creatingBranch}
+                onClick={() => setNewBranchModal(null)}
+              >
+                {t("branch.cancel")}
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={!newBranchName.trim() || creatingBranch}
+                onClick={handleCreateBranch}
+              >
+                {creatingBranch ? t("branch.creating") : t("branch.create")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {renameModal && (
+        <div className="modal-backdrop" onClick={() => setRenameModal(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <Pencil size={14} />
+                <span>{t("branch.renameTitle")}</span>
+              </div>
+              <button className="icon-btn" onClick={() => setRenameModal(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <input
+                className="modal-input"
+                type="text"
+                autoFocus
+                value={renameModal.newName}
+                onChange={(e) =>
+                  setRenameModal((prev) => (prev ? { ...prev, newName: e.target.value } : null))
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && renameModal.newName.trim()) void handleRenameBranch();
+                  if (e.key === "Escape") setRenameModal(null);
+                }}
+              />
+            </div>
+            <div className="modal-footer">
+              <button className="btn" onClick={() => setRenameModal(null)}>
+                {t("branch.cancel")}
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={!renameModal.newName.trim()}
+                onClick={handleRenameBranch}
+              >
+                {t("branch.renameSave")}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

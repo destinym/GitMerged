@@ -1,14 +1,37 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { GitCommitHorizontal, Search, FileCode2, RefreshCw } from "lucide-react";
-import type { BranchEntry, ChangedFile, CommitEntry, TwoWayDiffData } from "../types";
+import {
+  GitCommitHorizontal,
+  Search,
+  FileCode2,
+  RefreshCw,
+  GitCompareArrows,
+  RotateCcw,
+  GitPullRequestArrow,
+  ListOrdered,
+  X,
+} from "lucide-react";
+import type {
+  BranchEntry,
+  ChangedFile,
+  CommitEntry,
+  MergeResult,
+  RebasePlanItem,
+  RepoInfo,
+  TwoWayDiffData,
+} from "../types";
 import { DiffViewer } from "./DiffViewer";
+import { InteractiveRebaseModal } from "./InteractiveRebaseModal";
 import { useI18n } from "../i18n";
 
 interface GitLogViewProps {
   repoPath: string;
   branches: BranchEntry[];
   refreshToken: number;
+  disabled: boolean;
+  onRepoUpdated: (repo: RepoInfo, notice?: string) => void;
+  onMergeResult: (result: MergeResult) => Promise<void>;
+  onError: (err: string) => void;
 }
 
 const LANE_COLORS = ["#3574f0", "#499c54", "#9b6dff", "#e5a54b", "#e05561", "#38b2ac"];
@@ -42,7 +65,6 @@ function computeGraphRows(commits: CommitEntry[]): GraphRow[] {
       if (lanes[i] !== null) activeLanes.push(i);
     }
 
-    // Replace current commit slot with first parent; add extra parents to other lanes
     if (c.parents.length === 0) {
       lanes[lane] = null;
     } else {
@@ -60,7 +82,6 @@ function computeGraphRows(commits: CommitEntry[]): GraphRow[] {
       }
     }
 
-    // Deduplicate same hash across lanes
     const seen = new Set<string>();
     for (let i = 0; i < lanes.length; i++) {
       const h = lanes[i];
@@ -90,20 +111,36 @@ function classifyRef(refText: string): "head" | "remote" | "tag" | "local" {
   return "local";
 }
 
-export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps) {
+export function GitLogView({
+  repoPath,
+  branches,
+  refreshToken,
+  disabled,
+  onRepoUpdated,
+  onMergeResult,
+  onError,
+}: GitLogViewProps) {
   const { t } = useI18n();
   const [branchFilter, setBranchFilter] = useState<string>("");
+  const [authorFilter, setAuthorFilter] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState("");
   const [commits, setCommits] = useState<CommitEntry[]>([]);
   const [loadingLog, setLoadingLog] = useState(false);
   const [logError, setLogError] = useState<string | null>(null);
 
   const [selectedCommit, setSelectedCommit] = useState<CommitEntry | null>(null);
+  const [compareBaseCommit, setCompareBaseCommit] = useState<CommitEntry | null>(null);
   const [files, setFiles] = useState<ChangedFile[]>([]);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [selectedFile, setSelectedFile] = useState<ChangedFile | null>(null);
   const [diffData, setDiffData] = useState<TwoWayDiffData | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
+
+  const [rebaseModal, setRebaseModal] = useState<{
+    baseCommit: CommitEntry;
+    commitsToRebase: CommitEntry[];
+  } | null>(null);
+  const [runningRebase, setRunningRebase] = useState(false);
 
   const loadLog = async () => {
     setLoadingLog(true);
@@ -133,6 +170,11 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
     void loadLog();
   }, [repoPath, branchFilter, refreshToken]);
 
+  const isComparingTwoCommits =
+    compareBaseCommit !== null &&
+    selectedCommit !== null &&
+    compareBaseCommit.hash !== selectedCommit.hash;
+
   useEffect(() => {
     if (!selectedCommit) {
       setFiles([]);
@@ -147,10 +189,18 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
     setSelectedFile(null);
     setDiffData(null);
 
-    invoke<ChangedFile[]>("commit_files", {
-      repoPath,
-      commitHash: selectedCommit.hash,
-    })
+    const req = isComparingTwoCommits
+      ? invoke<ChangedFile[]>("commits_compare", {
+          repoPath,
+          baseHash: compareBaseCommit!.hash,
+          targetHash: selectedCommit.hash,
+        })
+      : invoke<ChangedFile[]>("commit_files", {
+          repoPath,
+          commitHash: selectedCommit.hash,
+        });
+
+    req
       .then((list) => {
         if (cancelled) return;
         setFiles(list);
@@ -168,7 +218,7 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
     return () => {
       cancelled = true;
     };
-  }, [repoPath, selectedCommit]);
+  }, [repoPath, selectedCommit, compareBaseCommit, isComparingTwoCommits]);
 
   useEffect(() => {
     if (!selectedCommit || !selectedFile) {
@@ -179,12 +229,22 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
     let cancelled = false;
     setLoadingDiff(true);
 
-    invoke<TwoWayDiffData>("commit_file_diff", {
-      repoPath,
-      commitHash: selectedCommit.hash,
-      filePath: selectedFile.path,
-      oldPath: selectedFile.oldPath ?? null,
-    })
+    const req = isComparingTwoCommits
+      ? invoke<TwoWayDiffData>("commits_file_diff", {
+          repoPath,
+          baseHash: compareBaseCommit!.hash,
+          targetHash: selectedCommit.hash,
+          filePath: selectedFile.path,
+          oldPath: selectedFile.oldPath ?? null,
+        })
+      : invoke<TwoWayDiffData>("commit_file_diff", {
+          repoPath,
+          commitHash: selectedCommit.hash,
+          filePath: selectedFile.path,
+          oldPath: selectedFile.oldPath ?? null,
+        });
+
+    req
       .then((data) => {
         if (!cancelled) setDiffData(data);
       })
@@ -198,21 +258,95 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
     return () => {
       cancelled = true;
     };
-  }, [repoPath, selectedCommit, selectedFile]);
+  }, [repoPath, selectedCommit, selectedFile, compareBaseCommit, isComparingTwoCommits]);
+
+  const authors = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of commits) set.add(c.author);
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [commits]);
 
   const filteredCommits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return commits;
-    return commits.filter(
-      (c) =>
+    return commits.filter((c) => {
+      if (authorFilter && c.author !== authorFilter) return false;
+      if (!q) return true;
+      return (
         c.subject.toLowerCase().includes(q) ||
         c.author.toLowerCase().includes(q) ||
         c.shortHash.toLowerCase().includes(q) ||
         c.refs.some((r) => r.toLowerCase().includes(q))
-    );
-  }, [commits, searchQuery]);
+      );
+    });
+  }, [commits, searchQuery, authorFilter]);
 
   const graphRows = useMemo(() => computeGraphRows(filteredCommits), [filteredCommits]);
+
+  const handleCherryPick = async (c: CommitEntry) => {
+    try {
+      const res = await invoke<MergeResult>("cherry_pick_cmd", {
+        repoPath,
+        commitHash: c.hash,
+      });
+      await onMergeResult(res);
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+
+  const handleRevert = async (c: CommitEntry) => {
+    try {
+      const res = await invoke<MergeResult>("revert_commit_cmd", {
+        repoPath,
+        commitHash: c.hash,
+      });
+      await onMergeResult(res);
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+
+  const handleReset = async (c: CommitEntry, mode: "soft" | "mixed" | "hard") => {
+    try {
+      const repo = await invoke<RepoInfo>("reset_commit_cmd", {
+        repoPath,
+        commitHash: c.hash,
+        mode,
+      });
+      onRepoUpdated(repo, t("notice.resetDone", { hash: c.shortHash, mode }));
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+
+  const openInteractiveRebase = (baseCommit: CommitEntry) => {
+    const idx = commits.findIndex((c) => c.hash === baseCommit.hash);
+    if (idx <= 0) return;
+    // Commits above baseCommit (newest -> oldest), reversed to oldest -> newest
+    const slice = commits.slice(0, idx).reverse();
+    setRebaseModal({ baseCommit, commitsToRebase: slice });
+  };
+
+  const handleRunInteractiveRebase = async (baseHash: string, items: RebasePlanItem[]) => {
+    setRunningRebase(true);
+    try {
+      const res = await invoke<MergeResult>("interactive_rebase_cmd", {
+        repoPath,
+        baseHash,
+        items,
+      });
+      setRebaseModal(null);
+      await onMergeResult(res);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setRunningRebase(false);
+    }
+  };
+
+  const selectedIndexInAll = selectedCommit
+    ? commits.findIndex((c) => c.hash === selectedCommit.hash)
+    : -1;
 
   return (
     <div className="log-workspace">
@@ -229,6 +363,18 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
             {branches.map((b) => (
               <option key={b.name} value={b.name}>
                 {b.isRemote ? t("log.remotePrefix", { name: b.name }) : b.name}
+              </option>
+            ))}
+          </select>
+          <select
+            className="select-input author-select"
+            value={authorFilter}
+            onChange={(e) => setAuthorFilter(e.target.value)}
+          >
+            <option value="">{t("log.authorAll")}</option>
+            {authors.map((a) => (
+              <option key={a} value={a}>
+                {a}
               </option>
             ))}
           </select>
@@ -252,6 +398,24 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
         </div>
       </div>
 
+      {isComparingTwoCommits && (
+        <div className="compare-commits-banner">
+          <GitCompareArrows size={13} />
+          <span>
+            {t("log.comparingBanner", {
+              base: compareBaseCommit!.shortHash,
+              target: selectedCommit!.shortHash,
+            })}
+          </span>
+          <button
+            className="btn btn-sm"
+            onClick={() => setCompareBaseCommit(null)}
+          >
+            <X size={11} /> {t("log.clearCompare")}
+          </button>
+        </div>
+      )}
+
       {logError && <div className="inline-error">{logError}</div>}
 
       <div className="log-split">
@@ -266,10 +430,13 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
                 const g = graphRows[idx];
                 const svgWidth = Math.max(24, (Math.min(g.maxLane, 6) + 1) * 14 + 10);
                 const isSelected = selectedCommit?.hash === c.hash;
+                const isBase = compareBaseCommit?.hash === c.hash;
                 return (
                   <button
                     key={c.hash}
-                    className={`commit-row ${isSelected ? "active" : ""}`}
+                    className={`commit-row ${isSelected ? "active" : ""} ${
+                      isBase ? "compare-base" : ""
+                    }`}
                     onClick={() => setSelectedCommit(c)}
                   >
                     <svg className="commit-graph" width={svgWidth} height={28}>
@@ -324,6 +491,58 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
                   <code>{selectedCommit.shortHash}</code> · {selectedCommit.author} ·{" "}
                   {selectedCommit.date}
                 </div>
+                <div className="commit-action-pills">
+                  <button
+                    className="btn-tiny"
+                    disabled={disabled}
+                    onClick={() => handleCherryPick(selectedCommit)}
+                  >
+                    <GitPullRequestArrow size={10} /> {t("log.cherryPick")}
+                  </button>
+                  <button
+                    className="btn-tiny"
+                    disabled={disabled}
+                    onClick={() => handleRevert(selectedCommit)}
+                  >
+                    <RotateCcw size={10} /> {t("log.revert")}
+                  </button>
+                  <button
+                    className="btn-tiny"
+                    disabled={disabled}
+                    onClick={() => handleReset(selectedCommit, "soft")}
+                  >
+                    {t("log.resetSoft")}
+                  </button>
+                  <button
+                    className="btn-tiny"
+                    disabled={disabled}
+                    onClick={() => handleReset(selectedCommit, "mixed")}
+                  >
+                    {t("log.resetMixed")}
+                  </button>
+                  <button
+                    className="btn-tiny btn-tiny-danger"
+                    disabled={disabled}
+                    onClick={() => handleReset(selectedCommit, "hard")}
+                  >
+                    {t("log.resetHard")}
+                  </button>
+                  <button
+                    className="btn-tiny"
+                    onClick={() => setCompareBaseCommit(selectedCommit)}
+                  >
+                    <GitCompareArrows size={10} /> {t("log.compareSelect")}
+                  </button>
+                  {selectedIndexInAll > 0 && (
+                    <button
+                      className="btn-tiny"
+                      disabled={disabled}
+                      onClick={() => openInteractiveRebase(selectedCommit)}
+                    >
+                      <ListOrdered size={10} /> {t("log.interactiveRebase")}
+                    </button>
+                  )}
+                </div>
               </div>
             )}
             <div className="file-list-scroll">
@@ -359,6 +578,16 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
           </div>
         </div>
       </div>
+
+      {rebaseModal && (
+        <InteractiveRebaseModal
+          baseCommit={rebaseModal.baseCommit}
+          commitsToRebase={rebaseModal.commitsToRebase}
+          running={runningRebase}
+          onClose={() => setRebaseModal(null)}
+          onSubmit={handleRunInteractiveRebase}
+        />
+      )}
     </div>
   );
 }

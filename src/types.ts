@@ -28,6 +28,13 @@ export interface DiffRange {
   kind: "added" | "deleted" | "modified";
 }
 
+export interface InlineSpan {
+  line: number;
+  fromCol: number;
+  toCol: number;
+  kind: "added" | "deleted";
+}
+
 export interface TwoWayDiffData {
   filePath: string;
   leftLabel: string;
@@ -36,6 +43,8 @@ export interface TwoWayDiffData {
   rightContent: string;
   leftRanges: DiffRange[];
   rightRanges: DiffRange[];
+  leftInline: InlineSpan[];
+  rightInline: InlineSpan[];
 }
 
 export interface ConflictFileEntry {
@@ -56,10 +65,35 @@ export interface RepoInfo {
   path: string;
   branch: string;
   isMerging: boolean;
+  isRebasing: boolean;
   changesCount: number;
   aheadCount: number;
+  stashesCount: number;
+  tagsCount: number;
   conflicts: ConflictFileEntry[];
   branches: BranchEntry[];
+}
+
+export interface StashEntry {
+  index: number;
+  reference: string;
+  message: string;
+  date: string;
+}
+
+export interface TagEntry {
+  name: string;
+  commitHash: string;
+  date: string;
+  subject: string;
+}
+
+export type RebaseAction = "pick" | "reword" | "squash" | "fixup" | "drop";
+
+export interface RebasePlanItem {
+  hash: string;
+  action: RebaseAction;
+  newMessage?: string | null;
 }
 
 export interface WorkingChangeEntry {

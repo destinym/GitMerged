@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { TwoWayDiffData } from "../types";
-import { CodePane, type LineHighlight } from "./CodePane";
+import { CodePane, type InlineHighlight, type LineHighlight } from "./CodePane";
 import { useI18n } from "../i18n";
 
 interface DiffViewerProps {
@@ -35,6 +35,26 @@ export function DiffViewer({
     }));
   }, [diff]);
 
+  const leftInline = useMemo<InlineHighlight[]>(() => {
+    if (!diff?.leftInline) return [];
+    return diff.leftInline.map((s) => ({
+      line: s.line,
+      fromCol: s.fromCol,
+      toCol: s.toCol,
+      className: "cm-inline-deleted",
+    }));
+  }, [diff]);
+
+  const rightInline = useMemo<InlineHighlight[]>(() => {
+    if (!diff?.rightInline) return [];
+    return diff.rightInline.map((s) => ({
+      line: s.line,
+      fromCol: s.fromCol,
+      toCol: s.toCol,
+      className: "cm-inline-added",
+    }));
+  }, [diff]);
+
   if (loading) {
     return <div className="diff-placeholder">{t("diff.loading")}</div>;
   }
@@ -62,6 +82,7 @@ export function DiffViewer({
             filePath={diff.filePath}
             readOnly
             highlights={leftHighlights}
+            inlineHighlights={leftInline}
             scrollTop={scrollTop}
             onScroll={setScrollTop}
           />
@@ -73,6 +94,7 @@ export function DiffViewer({
             filePath={diff.filePath}
             readOnly
             highlights={rightHighlights}
+            inlineHighlights={rightInline}
             scrollTop={scrollTop}
             onScroll={setScrollTop}
           />
