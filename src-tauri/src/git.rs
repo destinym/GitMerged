@@ -1,0 +1,624 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::diff3::{compute_two_way_diff, TwoWayDiffData};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoInfo {
+    pub path: String,
+    pub branch: String,
+    pub is_merging: bool,
+    pub conflicts: Vec<ConflictFileEntry>,
+    pub branches: Vec<BranchEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictFileEntry {
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchEntry {
+    pub name: String,
+    pub is_remote: bool,
+    pub is_current: bool,
+    pub commit_hash: String,
+    pub commit_date: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<String>,
+    pub subject: String,
+    pub author: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchCompareData {
+    pub current_branch: String,
+    pub target_branch: String,
+    pub incoming_commits: Vec<CommitEntry>,
+    pub outgoing_commits: Vec<CommitEntry>,
+    pub changed_files: Vec<ChangedFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeResult {
+    pub status: String,
+    pub message: String,
+    pub repo: RepoInfo,
+}
+
+fn git_command(repo_path: &str) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-c")
+        .arg("core.quotepath=false");
+
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15");
+    }
+
+    cmd
+}
+
+fn run_git(repo_path: &str, args: &[&str]) -> Result<String, String> {
+    let output = git_command(repo_path)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git {:?} exited with {}", args, output.status)
+        } else {
+            stderr
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn run_git_optional(repo_path: &str, args: &[&str]) -> String {
+    run_git(repo_path, args).unwrap_or_default()
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
+    let root = run_git(repo_path, &["rev-parse", "--show-toplevel"])?
+        .trim()
+        .to_string();
+
+    let branch = run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+
+    let is_merging = run_git(&root, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok();
+    let conflicts = list_conflict_files(&root)?;
+    let branches = list_branches(&root)?;
+
+    Ok(RepoInfo {
+        path: root,
+        branch,
+        is_merging,
+        conflicts,
+        branches,
+    })
+}
+
+pub fn list_branches(repo_path: &str) -> Result<Vec<BranchEntry>, String> {
+    let format = "%(refname)\t%(refname:short)\t%(HEAD)\t%(objectname:short)\t%(committerdate:relative)\t%(contents:subject)";
+    let output = run_git(
+        repo_path,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            &format!("--format={format}"),
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+
+    let mut branches = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.splitn(6, '\t').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let full_ref = parts[0];
+        if full_ref.ends_with("/HEAD") {
+            continue;
+        }
+        let is_remote = full_ref.starts_with("refs/remotes/");
+        branches.push(BranchEntry {
+            name: parts[1].to_string(),
+            is_remote,
+            is_current: parts[2].trim() == "*",
+            commit_hash: parts[3].to_string(),
+            commit_date: parts[4].to_string(),
+            subject: parts[5].to_string(),
+        });
+    }
+
+    Ok(branches)
+}
+
+pub fn list_conflict_files(repo_path: &str) -> Result<Vec<ConflictFileEntry>, String> {
+    let output = run_git(repo_path, &["status", "--porcelain=v1"])?;
+    let mut conflicts = Vec::new();
+
+    for line in output.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let xy = &line[0..2];
+        let is_unmerged = matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU");
+        if is_unmerged {
+            let file_path = line[3..].trim().trim_matches('"').to_string();
+            conflicts.push(ConflictFileEntry {
+                path: file_path,
+                status: xy.to_string(),
+            });
+        }
+    }
+
+    Ok(conflicts)
+}
+
+fn parse_commit_lines(output: &str) -> Vec<CommitEntry> {
+    let mut commits = Vec::new();
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let parents = parts[2]
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        let refs = parts[3]
+            .split(", ")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+
+        commits.push(CommitEntry {
+            hash: parts[0].to_string(),
+            short_hash: parts[1].to_string(),
+            parents,
+            refs,
+            subject: parts[4].to_string(),
+            author: parts[5].to_string(),
+            date: parts[6].to_string(),
+        });
+    }
+    commits
+}
+
+pub fn get_git_log(
+    repo_path: &str,
+    branch: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CommitEntry>, String> {
+    let limit_str = limit.clamp(1, 500).to_string();
+    let format = "--format=%H%x1f%h%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr";
+    let mut args = vec!["log", "--topo-order", "-n", &limit_str, format];
+    match branch {
+        Some(b) if !b.trim().is_empty() => args.push(b),
+        _ => args.push("--all"),
+    }
+
+    let output = run_git(repo_path, &args)?;
+    Ok(parse_commit_lines(&output))
+}
+
+fn parse_name_status(output: &str) -> Vec<ChangedFile> {
+    let mut files = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('\t').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let raw_status = parts[0];
+        let code = raw_status.chars().next().unwrap_or('M').to_string();
+        if (code == "R" || code == "C") && parts.len() >= 3 {
+            files.push(ChangedFile {
+                old_path: Some(parts[1].to_string()),
+                path: parts[2].to_string(),
+                status: code,
+            });
+        } else {
+            files.push(ChangedFile {
+                old_path: None,
+                path: parts[1].to_string(),
+                status: code,
+            });
+        }
+    }
+    files
+}
+
+pub fn get_commit_files(repo_path: &str, commit_hash: &str) -> Result<Vec<ChangedFile>, String> {
+    let output = run_git(
+        repo_path,
+        &[
+            "show",
+            "--name-status",
+            "--pretty=format:",
+            "--first-parent",
+            commit_hash,
+        ],
+    )?;
+    Ok(parse_name_status(&output))
+}
+
+pub fn get_commit_file_diff(
+    repo_path: &str,
+    commit_hash: &str,
+    file_path: &str,
+    old_path: Option<&str>,
+) -> Result<TwoWayDiffData, String> {
+    let left_path = old_path.unwrap_or(file_path);
+    let parent_ref = format!("{commit_hash}~1");
+    let has_parent = run_git(repo_path, &["rev-parse", "--verify", "--quiet", &parent_ref]).is_ok();
+
+    let left_content = if has_parent {
+        normalize_newlines(&run_git_optional(
+            repo_path,
+            &["show", &format!("{parent_ref}:{left_path}")],
+        ))
+    } else {
+        String::new()
+    };
+
+    let right_content = normalize_newlines(&run_git_optional(
+        repo_path,
+        &["show", &format!("{commit_hash}:{file_path}")],
+    ));
+
+    let short = &commit_hash[..commit_hash.len().min(7)];
+    let left_label = if has_parent {
+        format!("{short}~1 (Parent)")
+    } else {
+        "Empty (Root)".to_string()
+    };
+    let right_label = format!("{short} (Commit)");
+
+    Ok(compute_two_way_diff(
+        file_path.to_string(),
+        left_label,
+        right_label,
+        left_content,
+        right_content,
+    ))
+}
+
+pub fn compare_branches(repo_path: &str, target_branch: &str) -> Result<BranchCompareData, String> {
+    let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+
+    let format = "--format=%H%x1f%h%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr";
+    let incoming_range = format!("HEAD..{target_branch}");
+    let outgoing_range = format!("{target_branch}..HEAD");
+
+    let incoming_out = run_git(
+        repo_path,
+        &["log", "--topo-order", "-n", "100", format, &incoming_range],
+    )?;
+    let outgoing_out = run_git(
+        repo_path,
+        &["log", "--topo-order", "-n", "100", format, &outgoing_range],
+    )?;
+
+    let diff_out = run_git(repo_path, &["diff", "--name-status", "HEAD", target_branch])?;
+
+    Ok(BranchCompareData {
+        current_branch,
+        target_branch: target_branch.to_string(),
+        incoming_commits: parse_commit_lines(&incoming_out),
+        outgoing_commits: parse_commit_lines(&outgoing_out),
+        changed_files: parse_name_status(&diff_out),
+    })
+}
+
+pub fn get_branch_file_diff(
+    repo_path: &str,
+    target_branch: &str,
+    file_path: &str,
+    old_path: Option<&str>,
+) -> Result<TwoWayDiffData, String> {
+    let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+
+    let left_path = old_path.unwrap_or(file_path);
+    let left_content = normalize_newlines(&run_git_optional(
+        repo_path,
+        &["show", &format!("HEAD:{left_path}")],
+    ));
+    let right_content = normalize_newlines(&run_git_optional(
+        repo_path,
+        &["show", &format!("{target_branch}:{file_path}")],
+    ));
+
+    Ok(compute_two_way_diff(
+        file_path.to_string(),
+        format!("{current_branch} (Current)"),
+        target_branch.to_string(),
+        left_content,
+        right_content,
+    ))
+}
+
+pub fn fetch_repo(repo_path: &str) -> Result<RepoInfo, String> {
+    run_git(repo_path, &["fetch", "--all", "--prune"])?;
+    inspect_repo(repo_path)
+}
+
+pub fn pull_branch(repo_path: &str, branch: Option<&str>) -> Result<MergeResult, String> {
+    let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+
+    let target = branch
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&current_branch);
+
+    if target == current_branch {
+        let output = git_command(repo_path)
+            .args(["pull", "--no-edit"])
+            .output()
+            .map_err(|e| format!("Failed to run git pull: {e}"))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let combined = match (stdout.is_empty(), stderr.is_empty()) {
+            (false, false) => format!("{stdout}\n{stderr}"),
+            (false, true) => stdout.clone(),
+            (true, false) => stderr.clone(),
+            (true, true) => String::new(),
+        };
+
+        let repo = inspect_repo(repo_path)?;
+
+        if output.status.success() {
+            let status = if stdout.contains("Already up to date") {
+                "up_to_date"
+            } else {
+                "merged"
+            };
+            return Ok(MergeResult {
+                status: status.to_string(),
+                message: if combined.is_empty() {
+                    format!("Pulled '{target}'")
+                } else {
+                    combined
+                },
+                repo,
+            });
+        }
+
+        if !repo.conflicts.is_empty() || repo.is_merging {
+            return Ok(MergeResult {
+                status: "conflicts".to_string(),
+                message: format!(
+                    "Pull on '{target}' produced {} conflict(s)",
+                    repo.conflicts.len()
+                ),
+                repo,
+            });
+        }
+
+        return Err(if combined.is_empty() {
+            format!("git pull failed on '{target}'")
+        } else {
+            combined
+        });
+    }
+
+    // Update a non-current local branch via fast-forward fetch without switching HEAD
+    let upstream_arg = format!("{target}@{{upstream}}");
+    let (remote, remote_branch) = match run_git(
+        repo_path,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", &upstream_arg],
+    ) {
+        Ok(up) => {
+            let trimmed = up.trim();
+            if let Some((r, b)) = trimmed.split_once('/') {
+                (r.to_string(), b.to_string())
+            } else {
+                ("origin".to_string(), target.to_string())
+            }
+        }
+        Err(_) => ("origin".to_string(), target.to_string()),
+    };
+
+    let refspec = format!("{remote_branch}:{target}");
+    run_git(repo_path, &["fetch", &remote, &refspec])?;
+    let repo = inspect_repo(repo_path)?;
+
+    Ok(MergeResult {
+        status: "merged".to_string(),
+        message: format!("Updated local '{target}' from '{remote}/{remote_branch}'"),
+        repo,
+    })
+}
+
+pub fn merge_branch(repo_path: &str, target_branch: &str) -> Result<MergeResult, String> {
+    let output = git_command(repo_path)
+        .args(["merge", "--no-edit", target_branch])
+        .output()
+        .map_err(|e| format!("Failed to run git merge: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let combined = match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (false, true) => stdout.clone(),
+        (true, false) => stderr.clone(),
+        (true, true) => String::new(),
+    };
+
+    let repo = inspect_repo(repo_path)?;
+
+    if output.status.success() {
+        let status = if stdout.contains("Already up to date") {
+            "up_to_date"
+        } else {
+            "merged"
+        };
+        return Ok(MergeResult {
+            status: status.to_string(),
+            message: if combined.is_empty() {
+                format!("Merged {target_branch}")
+            } else {
+                combined
+            },
+            repo,
+        });
+    }
+
+    if !repo.conflicts.is_empty() || repo.is_merging {
+        return Ok(MergeResult {
+            status: "conflicts".to_string(),
+            message: format!(
+                "Merge from {target_branch} produced {} conflict(s)",
+                repo.conflicts.len()
+            ),
+            repo,
+        });
+    }
+
+    Err(if combined.is_empty() {
+        format!("git merge {target_branch} failed")
+    } else {
+        combined
+    })
+}
+
+pub fn complete_merge(repo_path: &str, message: Option<&str>) -> Result<RepoInfo, String> {
+    let conflicts = list_conflict_files(repo_path)?;
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "There are still {} unresolved conflict(s)",
+            conflicts.len()
+        ));
+    }
+
+    match message.map(|m| m.trim()).filter(|m| !m.is_empty()) {
+        Some(msg) => {
+            run_git(repo_path, &["commit", "-m", msg])?;
+        }
+        None => {
+            run_git(repo_path, &["commit", "--no-edit"])?;
+        }
+    }
+
+    inspect_repo(repo_path)
+}
+
+pub fn abort_merge(repo_path: &str) -> Result<RepoInfo, String> {
+    run_git(repo_path, &["merge", "--abort"])?;
+    inspect_repo(repo_path)
+}
+
+pub fn read_three_stages(
+    repo_path: &str,
+    file_path: &str,
+) -> Result<(String, String, String), String> {
+    // Stage 1 = base (common ancestor), Stage 2 = ours (local), Stage 3 = theirs (remote)
+    let base = run_git_optional(repo_path, &["show", &format!(":1:{file_path}")]);
+    let ours = run_git_optional(repo_path, &["show", &format!(":2:{file_path}")]);
+    let theirs = run_git_optional(repo_path, &["show", &format!(":3:{file_path}")]);
+
+    Ok((
+        normalize_newlines(&base),
+        normalize_newlines(&ours),
+        normalize_newlines(&theirs),
+    ))
+}
+
+pub fn save_and_stage(
+    repo_path: &str,
+    file_path: &str,
+    content: &str,
+    stage: bool,
+) -> Result<(), String> {
+    let full_path = Path::new(repo_path).join(file_path);
+    fs::write(&full_path, content)
+        .map_err(|e| format!("Failed to write {}: {e}", full_path.display()))?;
+
+    if stage {
+        run_git(repo_path, &["add", "--", file_path])?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commit_log_lines() {
+        let raw = "abcdef1234567890\x1fabcdef1\x1f1111111 2222222\x1fHEAD -> feature/x, origin/master\x1fMerge branch 'master'\x1fAlice\x1f2 hours ago\n";
+        let commits = parse_commit_lines(raw);
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].short_hash, "abcdef1");
+        assert_eq!(commits[0].parents, vec!["1111111", "2222222"]);
+        assert_eq!(commits[0].refs, vec!["HEAD -> feature/x", "origin/master"]);
+        assert_eq!(commits[0].subject, "Merge branch 'master'");
+        assert_eq!(commits[0].author, "Alice");
+    }
+
+    #[test]
+    fn parses_name_status_with_renames() {
+        let raw = "M\tsrc/main.rs\nA\tsrc/new.rs\nR100\tsrc/old.rs\tsrc/renamed.rs\n";
+        let files = parse_name_status(raw);
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].status, "M");
+        assert_eq!(files[0].path, "src/main.rs");
+        assert_eq!(files[2].status, "R");
+        assert_eq!(files[2].old_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(files[2].path, "src/renamed.rs");
+    }
+}

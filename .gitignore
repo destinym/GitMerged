@@ -1,0 +1,12 @@
+# Dependencies
+node_modules/
+dist/
+
+# Rust / Tauri
+src-tauri/target/
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
