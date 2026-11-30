@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { GitCommitHorizontal, Search, FileCode2, RefreshCw } from "lucide-react";
 import type { BranchEntry, ChangedFile, CommitEntry, TwoWayDiffData } from "../types";
 import { DiffViewer } from "./DiffViewer";
+import { useI18n } from "../i18n";
 
 interface GitLogViewProps {
   repoPath: string;
@@ -90,6 +91,7 @@ function classifyRef(refText: string): "head" | "remote" | "tag" | "local" {
 }
 
 export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps) {
+  const { t } = useI18n();
   const [branchFilter, setBranchFilter] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState("");
   const [commits, setCommits] = useState<CommitEntry[]>([]);
@@ -217,16 +219,16 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
       <div className="view-toolbar">
         <div className="toolbar-left">
           <GitCommitHorizontal size={15} />
-          <span className="view-title">Git Log</span>
+          <span className="view-title">{t("log.title")}</span>
           <select
             className="select-input"
             value={branchFilter}
             onChange={(e) => setBranchFilter(e.target.value)}
           >
-            <option value="">All Branches</option>
+            <option value="">{t("log.allBranches")}</option>
             {branches.map((b) => (
               <option key={b.name} value={b.name}>
-                {b.isRemote ? `[remote] ${b.name}` : b.name}
+                {b.isRemote ? t("log.remotePrefix", { name: b.name }) : b.name}
               </option>
             ))}
           </select>
@@ -234,16 +236,18 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
             <Search size={13} />
             <input
               type="text"
-              placeholder="Filter commits, author, hash, branch..."
+              placeholder={t("log.filterPlaceholder")}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
           </div>
         </div>
         <div className="toolbar-actions">
-          <span className="muted-meta">{filteredCommits.length} commits</span>
+          <span className="muted-meta">
+            {t("log.commitCount", { count: filteredCommits.length })}
+          </span>
           <button className="btn btn-sm" onClick={loadLog} disabled={loadingLog}>
-            <RefreshCw size={12} /> Reload
+            <RefreshCw size={12} /> {t("log.reload")}
           </button>
         </div>
       </div>
@@ -253,9 +257,9 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
       <div className="log-split">
         <div className="commit-list-pane">
           {loadingLog && commits.length === 0 ? (
-            <div className="empty-state">Loading git log...</div>
+            <div className="empty-state">{t("log.loading")}</div>
           ) : filteredCommits.length === 0 ? (
-            <div className="empty-state">No commits matched.</div>
+            <div className="empty-state">{t("log.empty")}</div>
           ) : (
             <div className="commit-table">
               {filteredCommits.map((c, idx) => {
@@ -311,7 +315,7 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
         <div className="commit-detail-pane">
           <div className="changed-files-column">
             <div className="pane-header">
-              Changed Files {selectedCommit ? `(${files.length})` : ""}
+              {t("log.changedFiles")} {selectedCommit ? `(${files.length})` : ""}
             </div>
             {selectedCommit && (
               <div className="commit-summary-card">
@@ -324,9 +328,9 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
             )}
             <div className="file-list-scroll">
               {loadingFiles ? (
-                <div className="empty-hint">Loading files...</div>
+                <div className="empty-hint">{t("log.loadingFiles")}</div>
               ) : files.length === 0 ? (
-                <div className="empty-hint">No file changes in this commit.</div>
+                <div className="empty-hint">{t("log.noFileChanges")}</div>
               ) : (
                 files.map((f) => (
                   <button
@@ -350,7 +354,7 @@ export function GitLogView({ repoPath, branches, refreshToken }: GitLogViewProps
             <DiffViewer
               diff={diffData}
               loading={loadingDiff}
-              emptyText="Select a changed file to inspect diff."
+              emptyText={t("log.selectFileDiff")}
             />
           </div>
         </div>

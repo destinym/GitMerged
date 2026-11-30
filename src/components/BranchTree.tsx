@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Folder, FolderOpen, GitBranch, Tag } from "lucide-react";
 import type { BranchEntry } from "../types";
+import { useI18n } from "../i18n";
 
 interface FolderNode {
   type: "folder";
@@ -123,6 +124,7 @@ export function BranchTree({
   menuBranchName,
   onOpenBranchMenu,
 }: BranchTreeProps) {
+  const { t } = useI18n();
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const searching = searchQuery.trim().length > 0;
 
@@ -230,7 +232,7 @@ export function BranchTree({
           ) : (
             <ChevronRight size={12} className="tree-chevron" />
           )}
-          <span className="tree-section-title">Local</span>
+          <span className="tree-section-title">{t("tree.local")}</span>
           <span className="tree-count">{localCount}</span>
         </button>
         {localOpen && (
@@ -238,7 +240,7 @@ export function BranchTree({
             {localTree.length > 0 ? (
               renderNodes(localTree, 1)
             ) : (
-              <div className="empty-hint">No local branches</div>
+              <div className="empty-hint">{t("tree.noLocal")}</div>
             )}
           </div>
         )}
@@ -254,7 +256,7 @@ export function BranchTree({
           ) : (
             <ChevronRight size={12} className="tree-chevron" />
           )}
-          <span className="tree-section-title">Remote</span>
+          <span className="tree-section-title">{t("tree.remote")}</span>
           <span className="tree-count">{remoteCount}</span>
         </button>
         {remoteOpen && (
@@ -262,7 +264,7 @@ export function BranchTree({
             {remoteTree.length > 0 ? (
               renderNodes(remoteTree, 1)
             ) : (
-              <div className="empty-hint">No remote branches</div>
+              <div className="empty-hint">{t("tree.noRemote")}</div>
             )}
           </div>
         )}

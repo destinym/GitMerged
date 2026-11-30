@@ -56,8 +56,21 @@ export interface RepoInfo {
   path: string;
   branch: string;
   isMerging: boolean;
+  changesCount: number;
   conflicts: ConflictFileEntry[];
   branches: BranchEntry[];
+}
+
+export interface WorkingChangeEntry {
+  path: string;
+  status: string;
+  staged: boolean;
+  unstaged: boolean;
+}
+
+export interface CommitResult {
+  message: string;
+  repo: RepoInfo;
 }
 
 export interface CommitEntry {

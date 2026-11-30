@@ -3,10 +3,11 @@ mod git;
 
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
-    abort_merge, compare_branches, complete_merge, fetch_repo, get_branch_file_diff,
-    get_commit_file_diff, get_commit_files, get_git_log, inspect_repo, merge_branch, pull_branch,
-    read_three_stages, save_and_stage, BranchCompareData, ChangedFile, CommitEntry, MergeResult,
-    RepoInfo,
+    abort_merge, commit_changes, compare_branches, complete_merge, discard_file_changes,
+    fetch_repo, get_branch_file_diff, get_commit_file_diff, get_commit_files, get_git_log,
+    get_working_file_diff, inspect_repo, list_working_changes, merge_branch, pull_branch,
+    read_three_stages, save_and_stage, BranchCompareData, ChangedFile, CommitEntry, CommitResult,
+    MergeResult, RepoInfo, WorkingChangeEntry,
 };
 
 #[tauri::command]
@@ -97,6 +98,41 @@ async fn abort_merge_cmd(repo_path: String) -> Result<RepoInfo, String> {
 }
 
 #[tauri::command]
+fn working_changes(repo_path: String) -> Result<Vec<WorkingChangeEntry>, String> {
+    list_working_changes(&repo_path)
+}
+
+#[tauri::command]
+fn working_file_diff(repo_path: String, file_path: String) -> Result<TwoWayDiffData, String> {
+    get_working_file_diff(&repo_path, &file_path)
+}
+
+#[tauri::command]
+async fn commit_changes_cmd(
+    repo_path: String,
+    files: Vec<String>,
+    message: String,
+    push: bool,
+) -> Result<CommitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || commit_changes(&repo_path, &files, &message, push))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn discard_file_cmd(
+    repo_path: String,
+    file_path: String,
+    is_untracked: bool,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        discard_file_changes(&repo_path, &file_path, is_untracked)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
 fn load_conflict_file(repo_path: String, file_path: String) -> Result<ThreeWayMergeData, String> {
     let (base, ours, theirs) = read_three_stages(&repo_path, &file_path)?;
     Ok(compute_three_way(file_path, base, ours, theirs))
@@ -129,6 +165,10 @@ pub fn run() {
             merge_branch_cmd,
             complete_merge_cmd,
             abort_merge_cmd,
+            working_changes,
+            working_file_diff,
+            commit_changes_cmd,
+            discard_file_cmd,
             load_conflict_file,
             save_resolved_file,
         ])

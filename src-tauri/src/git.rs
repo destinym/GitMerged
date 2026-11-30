@@ -11,8 +11,25 @@ pub struct RepoInfo {
     pub path: String,
     pub branch: String,
     pub is_merging: bool,
+    pub changes_count: usize,
     pub conflicts: Vec<ConflictFileEntry>,
     pub branches: Vec<BranchEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingChangeEntry {
+    pub path: String,
+    pub status: String,
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitResult {
+    pub message: String,
+    pub repo: RepoInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,12 +140,14 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
 
     let is_merging = run_git(&root, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok();
     let conflicts = list_conflict_files(&root)?;
+    let changes_count = list_working_changes(&root).map(|v| v.len()).unwrap_or(0);
     let branches = list_branches(&root)?;
 
     Ok(RepoInfo {
         path: root,
         branch,
         is_merging,
+        changes_count,
         conflicts,
         branches,
     })
@@ -169,6 +188,150 @@ pub fn list_branches(repo_path: &str) -> Result<Vec<BranchEntry>, String> {
     }
 
     Ok(branches)
+}
+
+pub fn list_working_changes(repo_path: &str) -> Result<Vec<WorkingChangeEntry>, String> {
+    let output = run_git(repo_path, &["status", "--porcelain=v1", "-uall"])?;
+    let mut changes = Vec::new();
+
+    for line in output.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let xy = &line[0..2];
+        let is_unmerged = matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU");
+        if is_unmerged {
+            continue;
+        }
+
+        let raw_path = line[3..].trim();
+        let file_path = if let Some((_, new_part)) = raw_path.split_once(" -> ") {
+            new_part.trim().trim_matches('"').to_string()
+        } else {
+            raw_path.trim_matches('"').to_string()
+        };
+
+        if xy == "??" {
+            changes.push(WorkingChangeEntry {
+                path: file_path,
+                status: "U".to_string(),
+                staged: false,
+                unstaged: true,
+            });
+            continue;
+        }
+
+        let mut chars = xy.chars();
+        let x = chars.next().unwrap_or(' ');
+        let y = chars.next().unwrap_or(' ');
+        let status = if x != ' ' {
+            x.to_string()
+        } else {
+            y.to_string()
+        };
+
+        changes.push(WorkingChangeEntry {
+            path: file_path,
+            status,
+            staged: x != ' ',
+            unstaged: y != ' ',
+        });
+    }
+
+    Ok(changes)
+}
+
+pub fn get_working_file_diff(repo_path: &str, file_path: &str) -> Result<TwoWayDiffData, String> {
+    let left_content = normalize_newlines(&run_git_optional(
+        repo_path,
+        &["show", &format!("HEAD:{file_path}")],
+    ));
+
+    let full_path = Path::new(repo_path).join(file_path);
+    let right_content = match fs::read_to_string(&full_path) {
+        Ok(content) => normalize_newlines(&content),
+        Err(_) => String::new(),
+    };
+
+    Ok(compute_two_way_diff(
+        file_path.to_string(),
+        "HEAD".to_string(),
+        "Working Tree".to_string(),
+        left_content,
+        right_content,
+    ))
+}
+
+pub fn commit_changes(
+    repo_path: &str,
+    files: &[String],
+    message: &str,
+    push: bool,
+) -> Result<CommitResult, String> {
+    let trimmed_msg = message.trim();
+    if trimmed_msg.is_empty() {
+        return Err("Commit message cannot be empty".to_string());
+    }
+    if files.is_empty() {
+        return Err("No files selected to commit".to_string());
+    }
+
+    // Stage selected files (works for modified, untracked, and deleted files)
+    let mut add_args: Vec<&str> = vec!["add", "--"];
+    for f in files {
+        add_args.push(f.as_str());
+    }
+    run_git(repo_path, &add_args)?;
+
+    // Commit specifically the selected files
+    let mut commit_args: Vec<&str> = vec!["commit", "-m", trimmed_msg, "--"];
+    for f in files {
+        commit_args.push(f.as_str());
+    }
+    run_git(repo_path, &commit_args)?;
+
+    let mut summary = format!("Committed {} file(s)", files.len());
+
+    if push {
+        let push_res = run_git(repo_path, &["push"]);
+        if let Err(err) = push_res {
+            // If branch has no upstream yet, retry with -u origin <branch>
+            if err.contains("has no upstream branch") || err.contains("set-upstream") {
+                let branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])?
+                    .trim()
+                    .to_string();
+                run_git(repo_path, &["push", "-u", "origin", &branch])?;
+                summary = format!("Committed & pushed '{branch}'");
+            } else {
+                return Err(format!("Committed locally, but push failed: {err}"));
+            }
+        } else {
+            summary = format!("Committed & pushed {} file(s)", files.len());
+        }
+    }
+
+    let repo = inspect_repo(repo_path)?;
+    Ok(CommitResult {
+        message: summary,
+        repo,
+    })
+}
+
+pub fn discard_file_changes(
+    repo_path: &str,
+    file_path: &str,
+    is_untracked: bool,
+) -> Result<RepoInfo, String> {
+    if is_untracked {
+        let full_path = Path::new(repo_path).join(file_path);
+        if full_path.exists() {
+            fs::remove_file(&full_path)
+                .map_err(|e| format!("Failed to remove {}: {e}", full_path.display()))?;
+        }
+    } else {
+        run_git(repo_path, &["checkout", "HEAD", "--", file_path])?;
+    }
+    inspect_repo(repo_path)
 }
 
 pub fn list_conflict_files(repo_path: &str) -> Result<Vec<ConflictFileEntry>, String> {

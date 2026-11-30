@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import type { BranchCompareData, ChangedFile, TwoWayDiffData } from "../types";
 import { DiffViewer } from "./DiffViewer";
+import { useI18n } from "../i18n";
 
 interface BranchCompareViewProps {
   repoPath: string;
@@ -28,6 +29,7 @@ export function BranchCompareView({
   refreshToken,
   onMerge,
 }: BranchCompareViewProps) {
+  const { t } = useI18n();
   const [compareData, setCompareData] = useState<BranchCompareData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -100,19 +102,21 @@ export function BranchCompareView({
         <div className="toolbar-left">
           <GitCompareArrows size={15} />
           <span className="view-title">
-            Compare <code>{compareData?.currentBranch ?? "HEAD"}</code> ←{" "}
+            {t("compare.title")} <code>{compareData?.currentBranch ?? "HEAD"}</code> ←{" "}
             <code>{targetBranch}</code>
           </span>
           {compareData && (
             <span className="badge badge-info">
-              {compareData.incomingCommits.length} incoming · {compareData.changedFiles.length}{" "}
-              files
+              {t("compare.badge", {
+                commits: compareData.incomingCommits.length,
+                files: compareData.changedFiles.length,
+              })}
             </span>
           )}
         </div>
         <div className="toolbar-actions">
           <button className="btn btn-sm" onClick={loadCompare} disabled={loading}>
-            <RefreshCw size={12} /> Refresh
+            <RefreshCw size={12} /> {t("compare.refresh")}
           </button>
           <button
             className="btn btn-primary btn-sm"
@@ -120,12 +124,14 @@ export function BranchCompareView({
             onClick={() => onMerge(targetBranch)}
             title={
               isMerging
-                ? "Finish or abort current merge first"
-                : `Merge ${targetBranch} into current branch`
+                ? t("compare.mergeDisabledHint")
+                : t("compare.mergeHint", { branch: targetBranch })
             }
           >
             <GitMerge size={13} />
-            {busyMerging ? "Merging..." : `Merge ${targetBranch} into Current`}
+            {busyMerging
+              ? t("compare.merging")
+              : t("compare.mergeBtn", { branch: targetBranch })}
           </button>
         </div>
       </div>
@@ -137,34 +143,38 @@ export function BranchCompareView({
           className={`subtab-btn ${tab === "files" ? "active" : ""}`}
           onClick={() => setTab("files")}
         >
-          Changed Files ({compareData?.changedFiles.length ?? 0})
+          {t("compare.tabFiles", { count: compareData?.changedFiles.length ?? 0 })}
         </button>
         <button
           className={`subtab-btn ${tab === "incoming" ? "active" : ""}`}
           onClick={() => setTab("incoming")}
         >
-          <ArrowDownLeft size={12} /> Incoming from {targetBranch} (
-          {compareData?.incomingCommits.length ?? 0})
+          <ArrowDownLeft size={12} />{" "}
+          {t("compare.tabIncoming", {
+            branch: targetBranch,
+            count: compareData?.incomingCommits.length ?? 0,
+          })}
         </button>
         <button
           className={`subtab-btn ${tab === "outgoing" ? "active" : ""}`}
           onClick={() => setTab("outgoing")}
         >
-          <ArrowUpRight size={12} /> Only in Current ({compareData?.outgoingCommits.length ?? 0})
+          <ArrowUpRight size={12} />{" "}
+          {t("compare.tabOutgoing", { count: compareData?.outgoingCommits.length ?? 0 })}
         </button>
       </div>
 
       {loading && !compareData ? (
-        <div className="empty-state">Comparing branches...</div>
+        <div className="empty-state">{t("compare.loading")}</div>
       ) : tab === "files" ? (
         <div className="compare-files-split">
           <div className="changed-files-column">
             <div className="pane-header">
-              Files Differing ({compareData?.changedFiles.length ?? 0})
+              {t("compare.filesDiffering", { count: compareData?.changedFiles.length ?? 0 })}
             </div>
             <div className="file-list-scroll">
               {compareData && compareData.changedFiles.length === 0 ? (
-                <div className="empty-hint">No file differences between branches.</div>
+                <div className="empty-hint">{t("compare.noFileDiff")}</div>
               ) : (
                 compareData?.changedFiles.map((f) => (
                   <button
@@ -187,7 +197,7 @@ export function BranchCompareView({
             <DiffViewer
               diff={diffData}
               loading={loadingDiff}
-              emptyText="Select a file to compare Current vs Target branch."
+              emptyText={t("compare.selectFile")}
             />
           </div>
         </div>
@@ -199,8 +209,8 @@ export function BranchCompareView({
           ).length === 0 ? (
             <div className="empty-state">
               {tab === "incoming"
-                ? `Current branch already contains all commits from ${targetBranch}.`
-                : `No commits unique to current branch compared to ${targetBranch}.`}
+                ? t("compare.noIncoming", { branch: targetBranch })
+                : t("compare.noOutgoing", { branch: targetBranch })}
             </div>
           ) : (
             (tab === "incoming"

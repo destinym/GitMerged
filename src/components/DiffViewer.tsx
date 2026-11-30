@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { TwoWayDiffData } from "../types";
 import { CodePane, type LineHighlight } from "./CodePane";
+import { useI18n } from "../i18n";
 
 interface DiffViewerProps {
   diff: TwoWayDiffData | null;
@@ -11,8 +12,9 @@ interface DiffViewerProps {
 export function DiffViewer({
   diff,
   loading = false,
-  emptyText = "Select a file to inspect side-by-side diff.",
+  emptyText,
 }: DiffViewerProps) {
+  const { t } = useI18n();
   const [scrollTop, setScrollTop] = useState(0);
 
   const leftHighlights = useMemo<LineHighlight[]>(() => {
@@ -34,11 +36,11 @@ export function DiffViewer({
   }, [diff]);
 
   if (loading) {
-    return <div className="diff-placeholder">Loading diff...</div>;
+    return <div className="diff-placeholder">{t("diff.loading")}</div>;
   }
 
   if (!diff) {
-    return <div className="diff-placeholder">{emptyText}</div>;
+    return <div className="diff-placeholder">{emptyText ?? t("diff.empty")}</div>;
   }
 
   return (
@@ -46,7 +48,10 @@ export function DiffViewer({
       <div className="diff-file-bar">
         <span className="file-title">{diff.filePath}</span>
         <span className="diff-stats">
-          {diff.leftRanges.length} left / {diff.rightRanges.length} right change block(s)
+          {t("diff.stats", {
+            left: diff.leftRanges.length,
+            right: diff.rightRanges.length,
+          })}
         </span>
       </div>
       <div className="two-pane-grid">

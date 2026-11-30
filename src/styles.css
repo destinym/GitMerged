@@ -53,10 +53,36 @@ body,
 .brand {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   font-weight: 600;
   font-size: 15px;
   padding: 2px 4px;
+}
+
+.brand-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lang-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lang-btn:hover {
+  color: var(--text-primary);
+  background: #35383d;
 }
 
 .brand-dot {
@@ -1378,4 +1404,222 @@ body,
 .tree-branch-row.active .tree-action-arrow {
   opacity: 1;
   color: var(--text-primary);
+}
+
+/* Instant JetBrains-style hover tooltip */
+.has-tooltip {
+  position: relative;
+}
+
+.has-tooltip::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%) translateY(-2px);
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #141518;
+  border: 1px solid #43454a;
+  color: #e6e8ec;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  z-index: 1200;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+  transition: opacity 0.12s ease 0.12s, transform 0.12s ease 0.12s;
+}
+
+.has-tooltip.tooltip-right::after {
+  left: auto;
+  right: 0;
+  transform: translateY(-2px);
+}
+
+.has-tooltip:hover::after {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.has-tooltip.tooltip-right:hover::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Commit (Working Tree Changes) View */
+.tab-count {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(53, 116, 240, 0.28);
+  color: #a9c8ff;
+}
+
+.commit-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.commit-left-column {
+  width: 320px;
+  flex-shrink: 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.commit-list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.check-all-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.commit-file-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.commit-file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+}
+
+.commit-file-row:hover {
+  background: var(--bg-elevated);
+}
+
+.commit-file-row.active {
+  background: rgba(53, 116, 240, 0.2);
+  border-color: rgba(53, 116, 240, 0.5);
+}
+
+.commit-file-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.discard-btn {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.commit-file-row:hover .discard-btn {
+  opacity: 1;
+}
+
+.discard-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.btn-tiny {
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.btn-tiny-danger {
+  background: rgba(224, 85, 97, 0.25);
+  border-color: rgba(224, 85, 97, 0.6);
+  color: #ff9ca5;
+}
+
+.status-U {
+  background: rgba(73, 156, 84, 0.24);
+  color: #9ee0a7;
+}
+
+.commit-composer {
+  border-top: 1px solid var(--border);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #212327;
+}
+
+.commit-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 76px;
+  max-height: 180px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-root);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  outline: none;
+}
+
+.commit-textarea:focus {
+  border-color: var(--accent);
+}
+
+.commit-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.commit-actions .btn {
+  flex: 1;
+}
+
+.commit-right-diff {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.empty-state.small {
+  padding: 24px 12px;
+  font-size: 12px;
+  text-align: center;
 }
