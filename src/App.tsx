@@ -862,7 +862,6 @@ export function App() {
               />
               <StashTagsPanel
                 repoPath={repo.path}
-                stashesCount={repo.stashesCount}
                 tagsCount={repo.tagsCount}
                 refreshToken={refreshToken}
                 disabled={repo.isMerging || repo.isRebasing}
@@ -872,7 +871,6 @@ export function App() {
                   if (msg) setNotice(msg);
                   bumpRefresh();
                 }}
-                onMergeResult={applyMergeResult}
                 onError={(err) => setError(err)}
               />
             </div>
@@ -989,7 +987,6 @@ export function App() {
                 </button>
               )}
               <div className="top-tabs-spacer" />
-              <span className="shortcuts-hint">{t("shortcuts.hint")}</span>
               <button
                 className="lang-btn has-tooltip tooltip-right"
                 onClick={toggleLocale}
@@ -1021,13 +1018,16 @@ export function App() {
               {activeTab === "commit" && (
                 <CommitView
                   repoPath={repo.path}
+                  stashesCount={repo.stashesCount}
                   refreshToken={refreshToken}
+                  disabled={repo.isMerging || repo.isRebasing}
                   onRepoUpdated={(nextRepo, msg) => {
                     setRepo(nextRepo);
                     setError(null);
                     if (msg) setNotice(msg);
                     bumpRefresh();
                   }}
+                  onMergeResult={applyMergeResult}
                   onError={(err) => setError(err)}
                 />
               )}
