@@ -57,6 +57,7 @@ export interface RepoInfo {
   branch: string;
   isMerging: boolean;
   changesCount: number;
+  aheadCount: number;
   conflicts: ConflictFileEntry[];
   branches: BranchEntry[];
 }

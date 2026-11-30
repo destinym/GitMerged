@@ -6,8 +6,8 @@ use git::{
     abort_merge, commit_changes, compare_branches, complete_merge, discard_file_changes,
     fetch_repo, get_branch_file_diff, get_commit_file_diff, get_commit_files, get_git_log,
     get_working_file_diff, inspect_repo, list_working_changes, merge_branch, pull_branch,
-    read_three_stages, save_and_stage, BranchCompareData, ChangedFile, CommitEntry, CommitResult,
-    MergeResult, RepoInfo, WorkingChangeEntry,
+    push_current_branch, read_three_stages, save_and_stage, BranchCompareData, ChangedFile,
+    CommitEntry, CommitResult, MergeResult, RepoInfo, WorkingChangeEntry,
 };
 
 #[tauri::command]
@@ -23,6 +23,13 @@ fn refresh_repo(repo_path: String) -> Result<RepoInfo, String> {
 #[tauri::command]
 async fn fetch_repo_cmd(repo_path: String) -> Result<RepoInfo, String> {
     tauri::async_runtime::spawn_blocking(move || fetch_repo(&repo_path))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn push_branch_cmd(repo_path: String) -> Result<CommitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || push_current_branch(&repo_path))
         .await
         .map_err(|e| format!("Task join error: {e}"))?
 }
@@ -157,6 +164,7 @@ pub fn run() {
             refresh_repo,
             fetch_repo_cmd,
             pull_branch_cmd,
+            push_branch_cmd,
             git_log,
             commit_files,
             commit_file_diff,

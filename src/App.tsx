@@ -11,14 +11,24 @@ import {
   GitCommitHorizontal,
   CloudDownload,
   ArrowDownLeft,
+  ArrowUpRight,
   CheckCircle2,
   XCircle,
   Search,
   Copy,
   Languages,
   FileDiff,
+  ChevronDown,
+  Check,
+  X,
 } from "lucide-react";
-import type { BranchEntry, MergeResult, RepoInfo, ThreeWayMergeData } from "./types";
+import type {
+  BranchEntry,
+  CommitResult,
+  MergeResult,
+  RepoInfo,
+  ThreeWayMergeData,
+} from "./types";
 import { MergeWorkspace } from "./components/MergeWorkspace";
 import { GitLogView } from "./components/GitLogView";
 import { BranchCompareView } from "./components/BranchCompareView";
@@ -28,9 +38,37 @@ import { useI18n } from "./i18n";
 
 type ActiveTab = "log" | "commit" | "compare" | "merge";
 
+const LAST_REPO_KEY = "gitmerged.lastRepoPath";
+const RECENT_REPOS_KEY = "gitmerged.recentRepos";
+const MAX_RECENT_REPOS = 12;
+
+function loadRecentRepos(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_REPOS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+function saveRecentRepos(paths: string[]) {
+  try {
+    localStorage.setItem(RECENT_REPOS_KEY, JSON.stringify(paths.slice(0, MAX_RECENT_REPOS)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function App() {
   const { locale, toggleLocale, t } = useI18n();
   const [repo, setRepo] = useState<RepoInfo | null>(null);
+  const [recentRepos, setRecentRepos] = useState<string[]>(loadRecentRepos);
+  const [repoMenuOpen, setRepoMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>("log");
   const [compareBranch, setCompareBranch] = useState<string | null>(null);
   const [selectedConflict, setSelectedConflict] = useState<string | null>(null);
@@ -39,6 +77,7 @@ export function App() {
   const [branchQuery, setBranchQuery] = useState("");
   const [fetching, setFetching] = useState(false);
   const [pullingTarget, setPullingTarget] = useState<string | null>(null);
+  const [pushing, setPushing] = useState(false);
   const [mergingTarget, setMergingTarget] = useState<string | null>(null);
   const [completingMerge, setCompletingMerge] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -52,10 +91,13 @@ export function App() {
   } | null>(null);
 
   useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
+    if (!contextMenu && !repoMenuOpen) return;
+    const close = () => {
+      setContextMenu(null);
+      setRepoMenuOpen(false);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
+      if (e.key === "Escape") close();
     };
     window.addEventListener("click", close);
     window.addEventListener("keydown", onKeyDown);
@@ -63,9 +105,69 @@ export function App() {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [contextMenu]);
+  }, [contextMenu, repoMenuOpen]);
 
   const bumpRefresh = () => setRefreshToken((n) => n + 1);
+
+  const recordOpenedRepo = (repoPath: string) => {
+    try {
+      localStorage.setItem(LAST_REPO_KEY, repoPath);
+    } catch {
+      // ignore storage errors
+    }
+    setRecentRepos((prev) => {
+      const next = [repoPath, ...prev.filter((p) => p !== repoPath)].slice(0, MAX_RECENT_REPOS);
+      saveRecentRepos(next);
+      return next;
+    });
+  };
+
+  const removeRecentRepo = (repoPath: string) => {
+    setRecentRepos((prev) => {
+      const next = prev.filter((p) => p !== repoPath);
+      saveRecentRepos(next);
+      return next;
+    });
+  };
+
+  const openRepoByPath = async (repoPath: string, silent = false) => {
+    if (!silent) {
+      setError(null);
+      setNotice(null);
+    }
+    try {
+      const info = await invoke<RepoInfo>("open_repo", { repoPath });
+      setRepo(info);
+      recordOpenedRepo(info.path);
+      setCompareBranch(null);
+      setMergeData(null);
+      setSelectedConflict(null);
+      setRepoMenuOpen(false);
+      bumpRefresh();
+
+      if (info.conflicts.length > 0) {
+        await selectConflictFile(info.path, info.conflicts[0].path);
+      } else {
+        setActiveTab("log");
+      }
+    } catch (e) {
+      if (!silent) {
+        setError(String(e));
+      }
+    }
+  };
+
+  // Auto-restore last opened repository on startup
+  useEffect(() => {
+    try {
+      const last = localStorage.getItem(LAST_REPO_KEY);
+      if (last) {
+        void openRepoByPath(last, true);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const handleOpenRepo = async () => {
     setError(null);
@@ -77,19 +179,7 @@ export function App() {
         title: t("dialog.selectRepo"),
       });
       if (!picked || typeof picked !== "string") return;
-
-      const info = await invoke<RepoInfo>("open_repo", { repoPath: picked });
-      setRepo(info);
-      setCompareBranch(null);
-      setMergeData(null);
-      setSelectedConflict(null);
-      bumpRefresh();
-
-      if (info.conflicts.length > 0) {
-        await selectConflictFile(info.path, info.conflicts[0].path);
-      } else {
-        setActiveTab("log");
-      }
+      await openRepoByPath(picked);
     } catch (e) {
       setError(String(e));
     }
@@ -150,6 +240,25 @@ export function App() {
       setError(String(e));
     } finally {
       setPullingTarget(null);
+    }
+  };
+
+  const handlePushBranch = async () => {
+    if (!repo) return;
+    setError(null);
+    setNotice(null);
+    setPushing(true);
+    try {
+      const result = await invoke<CommitResult>("push_branch_cmd", {
+        repoPath: repo.path,
+      });
+      setRepo(result.repo);
+      bumpRefresh();
+      setNotice(result.message);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPushing(false);
     }
   };
 
@@ -278,13 +387,15 @@ export function App() {
 
   const activeBusyText = pullingTarget
     ? t("busy.pulling", { branch: pullingTarget })
-    : fetching
-      ? t("busy.fetching")
-      : mergingTarget
-        ? t("busy.merging", { branch: mergingTarget })
-        : completingMerge
-          ? t("busy.completing")
-          : null;
+    : pushing && repo
+      ? t("busy.pushing", { branch: repo.branch })
+      : fetching
+        ? t("busy.fetching")
+        : mergingTarget
+          ? t("busy.merging", { branch: mergingTarget })
+          : completingMerge
+            ? t("busy.completing")
+            : null;
 
   return (
     <div className="app-shell">
@@ -311,14 +422,6 @@ export function App() {
             </svg>
             <span className="brand-name">GitMerged</span>
           </div>
-          <button
-            className="lang-btn has-tooltip tooltip-right"
-            onClick={toggleLocale}
-            data-tooltip={t("tooltip.switchLang")}
-          >
-            <Languages size={12} />
-            <span>{locale === "zh-CN" ? "中" : "EN"}</span>
-          </button>
         </div>
 
         <div className="sidebar-actions">
@@ -328,44 +431,125 @@ export function App() {
         </div>
 
         {repo && (
-          <div
-            className={`repo-meta clickable ${activeTab === "log" ? "active" : ""}`}
-            onClick={() => setActiveTab("log")}
-            title={t("tooltip.backToLog")}
-          >
-            <div className="repo-header">
-              <span className="repo-path" title={repo.path}>
-                {repo.path.split("/").pop()}
-              </span>
-              <div className="repo-header-btns" onClick={(e) => e.stopPropagation()}>
+          <div className="repo-switcher-wrap">
+            <div
+              className={`repo-meta clickable ${activeTab === "log" ? "active" : ""}`}
+              onClick={() => setActiveTab("log")}
+              title={t("tooltip.backToLog")}
+            >
+              <div className="repo-header">
                 <button
-                  className="icon-btn has-tooltip"
-                  onClick={() => handlePullBranch()}
-                  disabled={pullingTarget !== null || repo.isMerging}
-                  data-tooltip={t("tooltip.pullBranch", { branch: repo.branch })}
+                  className="repo-select-trigger has-tooltip"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setContextMenu(null);
+                    setRepoMenuOpen((v) => !v);
+                  }}
+                  data-tooltip={t("tooltip.switchRepo")}
                 >
-                  <ArrowDownLeft size={14} className={pullingTarget ? "spin" : ""} />
+                  <span className="repo-path" title={repo.path}>
+                    {repo.path.split("/").pop()}
+                  </span>
+                  <ChevronDown size={13} className="muted-icon" />
                 </button>
-                <button
-                  className="icon-btn has-tooltip"
-                  onClick={handleFetch}
-                  disabled={fetching}
-                  data-tooltip={t("tooltip.fetchAll")}
-                >
-                  <CloudDownload size={13} className={fetching ? "spin" : ""} />
-                </button>
-                <button
-                  className="icon-btn has-tooltip tooltip-right"
-                  onClick={handleRefresh}
-                  data-tooltip={t("tooltip.refreshRepo")}
-                >
-                  <RefreshCw size={13} />
-                </button>
+                <div className="repo-header-btns" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    className="icon-btn has-tooltip"
+                    onClick={() => handlePullBranch()}
+                    disabled={pullingTarget !== null || pushing || repo.isMerging}
+                    data-tooltip={t("tooltip.pullBranch", { branch: repo.branch })}
+                  >
+                    <ArrowDownLeft size={14} className={pullingTarget ? "spin" : ""} />
+                  </button>
+                  <button
+                    className={`icon-btn has-tooltip ${repo.aheadCount > 0 ? "icon-btn-ahead" : ""}`}
+                    onClick={handlePushBranch}
+                    disabled={pushing || pullingTarget !== null || repo.isMerging}
+                    data-tooltip={
+                      repo.aheadCount > 0
+                        ? t("tooltip.pushBranchAhead", {
+                            branch: repo.branch,
+                            count: repo.aheadCount,
+                          })
+                        : t("tooltip.pushBranch", { branch: repo.branch })
+                    }
+                  >
+                    <ArrowUpRight size={14} className={pushing ? "spin" : ""} />
+                    {repo.aheadCount > 0 && (
+                      <span className="ahead-dot">{repo.aheadCount}</span>
+                    )}
+                  </button>
+                  <button
+                    className="icon-btn has-tooltip"
+                    onClick={handleFetch}
+                    disabled={fetching}
+                    data-tooltip={t("tooltip.fetchAll")}
+                  >
+                    <CloudDownload size={13} className={fetching ? "spin" : ""} />
+                  </button>
+                  <button
+                    className="icon-btn has-tooltip tooltip-right"
+                    onClick={handleRefresh}
+                    data-tooltip={t("tooltip.refreshRepo")}
+                  >
+                    <RefreshCw size={13} />
+                  </button>
+                </div>
+              </div>
+              <div className="repo-branch">
+                <GitBranch size={12} /> {repo.branch}
               </div>
             </div>
-            <div className="repo-branch">
-              <GitBranch size={12} /> {repo.branch}
-            </div>
+
+            {repoMenuOpen && (
+              <div className="repo-dropdown" onClick={(e) => e.stopPropagation()}>
+                <div className="repo-dropdown-header">{t("repo.recent")}</div>
+                <div className="repo-dropdown-list">
+                  {recentRepos.map((p) => {
+                    const isCurrentRepo = p === repo.path;
+                    const name = p.split("/").pop() || p;
+                    return (
+                      <div
+                        key={p}
+                        className={`repo-dropdown-row ${isCurrentRepo ? "active" : ""}`}
+                      >
+                        <button
+                          className="repo-dropdown-item"
+                          onClick={() => openRepoByPath(p)}
+                          title={p}
+                        >
+                          <div className="repo-dropdown-name">
+                            {isCurrentRepo && <Check size={12} className="icon-accent" />}
+                            <span>{name}</span>
+                          </div>
+                          <div className="repo-dropdown-path">{p}</div>
+                        </button>
+                        {!isCurrentRepo && (
+                          <button
+                            className="icon-btn repo-remove-btn"
+                            onClick={() => removeRecentRepo(p)}
+                            title={t("repo.removeRecent")}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="context-menu-sep" />
+                <button
+                  className="context-menu-item"
+                  onClick={() => {
+                    setRepoMenuOpen(false);
+                    void handleOpenRepo();
+                  }}
+                >
+                  <FolderOpen size={13} />
+                  <span>{t("repo.openOther")}</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -480,15 +664,46 @@ export function App() {
           </div>
         )}
         {!repo ? (
-          <div className="welcome-screen">
-            <h1>GitMerged</h1>
-            <p>{t("app.tagline")}</p>
-            <div className="welcome-actions">
-              <button className="btn btn-primary" onClick={handleOpenRepo}>
-                <FolderOpen size={15} /> {t("action.openGitRepo")}
+          <>
+            <div className="top-tabs">
+              <div className="top-tabs-spacer" />
+              <button
+                className="lang-btn has-tooltip tooltip-right"
+                onClick={toggleLocale}
+                data-tooltip={t("tooltip.switchLang")}
+              >
+                <Languages size={12} />
+                <span>{locale === "zh-CN" ? "中文" : "EN"}</span>
               </button>
             </div>
-          </div>
+            <div className="welcome-screen">
+              <h1>GitMerged</h1>
+              <p>{t("app.tagline")}</p>
+              <div className="welcome-actions">
+                <button className="btn btn-primary" onClick={handleOpenRepo}>
+                  <FolderOpen size={15} /> {t("action.openGitRepo")}
+                </button>
+              </div>
+              {recentRepos.length > 0 && (
+                <div className="welcome-recents">
+                  <div className="section-label">{t("repo.recent")}</div>
+                  <div className="welcome-recent-list">
+                    {recentRepos.map((p) => (
+                      <button
+                        key={p}
+                        className="welcome-recent-item"
+                        onClick={() => openRepoByPath(p)}
+                        title={p}
+                      >
+                        <span className="welcome-recent-name">{p.split("/").pop() || p}</span>
+                        <span className="welcome-recent-path">{p}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
         ) : (
           <>
             <div className="top-tabs">
@@ -524,6 +739,15 @@ export function App() {
                   {t("tab.merge", { file: mergeData.filePath.split("/").pop() ?? mergeData.filePath })}
                 </button>
               )}
+              <div className="top-tabs-spacer" />
+              <button
+                className="lang-btn has-tooltip tooltip-right"
+                onClick={toggleLocale}
+                data-tooltip={t("tooltip.switchLang")}
+              >
+                <Languages size={12} />
+                <span>{locale === "zh-CN" ? "中文" : "EN"}</span>
+              </button>
             </div>
 
             <div className="tab-body">
@@ -595,6 +819,20 @@ export function App() {
                   ? t("menu.pullCurrent", { branch: contextMenu.branch.name })
                   : t("menu.pullUpdate", { branch: contextMenu.branch.name })}
               </span>
+            </button>
+          )}
+
+          {contextMenu.branch.isCurrent && (
+            <button
+              className="context-menu-item primary"
+              disabled={repo.isMerging || pushing}
+              onClick={() => {
+                setContextMenu(null);
+                void handlePushBranch();
+              }}
+            >
+              <ArrowUpRight size={13} />
+              <span>{t("menu.pushCurrent", { branch: contextMenu.branch.name })}</span>
             </button>
           )}
 

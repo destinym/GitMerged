@@ -13,8 +13,16 @@ const zhCN = {
   "tooltip.switchLang": "切换语言 (Switch to English)",
   "tooltip.backToLog": "点击返回 Git Log",
   "tooltip.pullBranch": "拉取当前分支 (git pull {branch})",
+  "tooltip.pushBranch": "推送当前分支 (git push {branch})",
+  "tooltip.pushBranchAhead": "推送当前分支（有 {count} 条待推送提交）",
   "tooltip.fetchAll": "拉取全部远端引用 (git fetch --all --prune)",
   "tooltip.refreshRepo": "刷新仓库状态",
+  "tooltip.switchRepo": "切换项目仓库",
+
+  // Recent Repositories
+  "repo.recent": "最近打开的项目",
+  "repo.openOther": "打开其他仓库...",
+  "repo.removeRecent": "从最近列表移除",
 
   // Sidebar & Branch Tree
   "sidebar.mergingConflicts": "合并中 · {count} 个冲突",
@@ -31,6 +39,7 @@ const zhCN = {
 
   // Branch Action Menu
   "menu.pullCurrent": "拉取 '{branch}'",
+  "menu.pushCurrent": "推送 '{branch}'",
   "menu.pullUpdate": "拉取 / 更新 '{branch}'",
   "menu.mergeInto": "合并 '{source}' 到 '{target}'",
   "menu.compareWith": "与 '{target}' 对比差异",
@@ -62,6 +71,7 @@ const zhCN = {
 
   // Busy & Toast Notices
   "busy.pulling": "正在拉取 '{branch}'...",
+  "busy.pushing": "正在推送 '{branch}'...",
   "busy.fetching": "正在 Fetch 远端分支...",
   "busy.merging": "正在合并 '{branch}'...",
   "busy.completing": "正在完成合并提交...",
@@ -150,8 +160,16 @@ const en: Record<TranslationKey, string> = {
   "tooltip.switchLang": "Switch Language (切换到中文)",
   "tooltip.backToLog": "Click to view Git Log",
   "tooltip.pullBranch": "git pull ({branch})",
+  "tooltip.pushBranch": "git push ({branch})",
+  "tooltip.pushBranchAhead": "Push {branch} ({count} unpushed commit(s))",
   "tooltip.fetchAll": "git fetch --all --prune",
   "tooltip.refreshRepo": "Refresh repository",
+  "tooltip.switchRepo": "Switch project repository",
+
+  // Recent Repositories
+  "repo.recent": "Recent Projects",
+  "repo.openOther": "Open Another Repository...",
+  "repo.removeRecent": "Remove from recent list",
 
   // Sidebar & Branch Tree
   "sidebar.mergingConflicts": "Merging · {count} conflict(s)",
@@ -168,6 +186,7 @@ const en: Record<TranslationKey, string> = {
 
   // Branch Action Menu
   "menu.pullCurrent": "Pull '{branch}'",
+  "menu.pushCurrent": "Push '{branch}'",
   "menu.pullUpdate": "Pull / Update '{branch}'",
   "menu.mergeInto": "Merge '{source}' into '{target}'",
   "menu.compareWith": "Compare with '{target}'",
@@ -199,6 +218,7 @@ const en: Record<TranslationKey, string> = {
 
   // Busy & Toast Notices
   "busy.pulling": "Pulling '{branch}'...",
+  "busy.pushing": "Pushing '{branch}'...",
   "busy.fetching": "Fetching remotes...",
   "busy.merging": "Merging '{branch}'...",
   "busy.completing": "Completing merge commit...",
@@ -288,8 +308,14 @@ function detectInitialLocale(): Locale {
   } catch {
     // ignore storage errors
   }
-  const navLang = (typeof navigator !== "undefined" ? navigator.language : "en").toLowerCase();
-  return navLang.startsWith("zh") ? "zh-CN" : "en";
+  if (typeof navigator !== "undefined") {
+    const candidates = [navigator.language, ...(navigator.languages ?? [])].filter(Boolean);
+    for (const lang of candidates) {
+      if (lang.toLowerCase().startsWith("zh")) return "zh-CN";
+      if (lang.toLowerCase().startsWith("en")) return "en";
+    }
+  }
+  return "en";
 }
 
 interface I18nContextValue {

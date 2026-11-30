@@ -12,6 +12,7 @@ pub struct RepoInfo {
     pub branch: String,
     pub is_merging: bool,
     pub changes_count: usize,
+    pub ahead_count: usize,
     pub conflicts: Vec<ConflictFileEntry>,
     pub branches: Vec<BranchEntry>,
 }
@@ -141,6 +142,10 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
     let is_merging = run_git(&root, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok();
     let conflicts = list_conflict_files(&root)?;
     let changes_count = list_working_changes(&root).map(|v| v.len()).unwrap_or(0);
+    let ahead_count = run_git(&root, &["rev-list", "--count", "@{upstream}..HEAD"])
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
     let branches = list_branches(&root)?;
 
     Ok(RepoInfo {
@@ -148,6 +153,7 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
         branch,
         is_merging,
         changes_count,
+        ahead_count,
         conflicts,
         branches,
     })
@@ -313,6 +319,27 @@ pub fn commit_changes(
     let repo = inspect_repo(repo_path)?;
     Ok(CommitResult {
         message: summary,
+        repo,
+    })
+}
+
+pub fn push_current_branch(repo_path: &str) -> Result<CommitResult, String> {
+    let branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+
+    let push_res = run_git(repo_path, &["push"]);
+    if let Err(err) = push_res {
+        if err.contains("has no upstream branch") || err.contains("set-upstream") {
+            run_git(repo_path, &["push", "-u", "origin", &branch])?;
+        } else {
+            return Err(err);
+        }
+    }
+
+    let repo = inspect_repo(repo_path)?;
+    Ok(CommitResult {
+        message: format!("Pushed '{branch}' to remote"),
         repo,
     })
 }

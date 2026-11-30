@@ -460,9 +460,18 @@ body,
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 6px 10px 0;
+  min-height: 36px;
+  padding: 6px 12px 0 10px;
   background: var(--bg-panel);
   border-bottom: 1px solid var(--border);
+}
+
+.top-tabs-spacer {
+  flex: 1;
+}
+
+.top-tabs .lang-btn {
+  margin-bottom: 6px;
 }
 
 .top-tab {
@@ -1622,4 +1631,171 @@ body,
   padding: 24px 12px;
   font-size: 12px;
   text-align: center;
+}
+
+/* Multi-project switcher & Push badge */
+.repo-switcher-wrap {
+  position: relative;
+}
+
+.repo-select-trigger {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.repo-select-trigger:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.icon-btn-ahead {
+  color: #8ab4ff;
+  gap: 2px;
+  padding: 3px 5px;
+  background: rgba(53, 116, 240, 0.16);
+}
+
+.ahead-dot {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.repo-dropdown {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 1100;
+  background: #2b2d30;
+  border: 1px solid #43454a;
+  border-radius: 7px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.repo-dropdown-header {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  padding: 4px 8px;
+}
+
+.repo-dropdown-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.repo-dropdown-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 5px;
+}
+
+.repo-dropdown-row:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.repo-dropdown-row.active {
+  background: rgba(53, 116, 240, 0.18);
+}
+
+.repo-dropdown-item {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+
+.repo-dropdown-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.repo-dropdown-path {
+  font-size: 10px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-top: 1px;
+}
+
+.repo-remove-btn {
+  opacity: 0;
+  margin-right: 4px;
+}
+
+.repo-dropdown-row:hover .repo-remove-btn {
+  opacity: 0.8;
+}
+
+.welcome-recents {
+  margin-top: 20px;
+  width: 360px;
+  max-width: 90%;
+}
+
+.welcome-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.welcome-recent-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.welcome-recent-item:hover {
+  background: var(--bg-elevated);
+  border-color: #50545c;
+}
+
+.welcome-recent-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.welcome-recent-path {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
