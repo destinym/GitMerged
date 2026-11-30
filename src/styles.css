@@ -428,13 +428,13 @@ body,
 
 .toast-stack {
   position: absolute;
-  top: 42px;
-  right: 14px;
+  bottom: 16px;
+  right: 16px;
   z-index: 900;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: 440px;
+  max-width: 380px;
 }
 
 .toast-item {

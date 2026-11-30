@@ -95,6 +95,13 @@ export function App() {
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Auto-dismiss success notices after 4 seconds
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -210,15 +217,18 @@ export function App() {
 
   const handleFetch = async () => {
     if (!repo) return;
+    console.info("[GitMerged] fetch start:", repo.path);
     setError(null);
     setNotice(null);
     setFetching(true);
     try {
       const info = await invoke<RepoInfo>("fetch_repo_cmd", { repoPath: repo.path });
+      console.info("[GitMerged] fetch success:", info.branch);
       setRepo(info);
       bumpRefresh();
       setNotice(t("notice.fetched"));
     } catch (e) {
+      console.error("[GitMerged] fetch failed:", e);
       setError(String(e));
     } finally {
       setFetching(false);
@@ -228,6 +238,7 @@ export function App() {
   const handlePullBranch = async (branchName?: string) => {
     if (!repo) return;
     const target = branchName ?? repo.branch;
+    console.info("[GitMerged] pull start:", repo.path, "branch=", target);
     setError(null);
     setNotice(null);
     setPullingTarget(target);
@@ -236,6 +247,7 @@ export function App() {
         repoPath: repo.path,
         branch: branchName ?? null,
       });
+      console.info("[GitMerged] pull result:", result.status, result.message);
       setRepo(result.repo);
       bumpRefresh();
 
@@ -248,6 +260,7 @@ export function App() {
         setNotice(result.message);
       }
     } catch (e) {
+      console.error("[GitMerged] pull failed:", e);
       setError(String(e));
     } finally {
       setPullingTarget(null);
@@ -256,6 +269,7 @@ export function App() {
 
   const handlePushBranch = async () => {
     if (!repo) return;
+    console.info("[GitMerged] push start:", repo.path);
     setError(null);
     setNotice(null);
     setPushing(true);
@@ -263,10 +277,12 @@ export function App() {
       const result = await invoke<CommitResult>("push_branch_cmd", {
         repoPath: repo.path,
       });
+      console.info("[GitMerged] push result:", result.message);
       setRepo(result.repo);
       bumpRefresh();
       setNotice(result.message);
     } catch (e) {
+      console.error("[GitMerged] push failed:", e);
       setError(String(e));
     } finally {
       setPushing(false);
@@ -876,9 +892,6 @@ export function App() {
             </div>
           </div>
         )}
-
-        {notice && <div className="notice-box">{notice}</div>}
-        {error && <div className="error-box">{error}</div>}
       </aside>
 
       <main className="main-area">

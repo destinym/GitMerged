@@ -1,5 +1,8 @@
 mod diff3;
 mod git;
+mod logger;
+
+use serde::Serialize;
 
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
@@ -15,21 +18,52 @@ use git::{
     WorkingChangeEntry,
 };
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogsPayload {
+    path: String,
+    lines: Vec<String>,
+}
+
+#[tauri::command]
+fn get_logs_cmd() -> LogsPayload {
+    LogsPayload {
+        path: logger::get_log_path(),
+        lines: logger::get_recent_logs(),
+    }
+}
+
+#[tauri::command]
+fn clear_logs_cmd() -> Result<(), String> {
+    logger::clear_logs()
+}
+
 #[tauri::command]
 fn open_repo(repo_path: String) -> Result<RepoInfo, String> {
-    inspect_repo(&repo_path)
+    logger::info("cmd", format!("open_repo repo_path={repo_path}"));
+    let res = inspect_repo(&repo_path);
+    if let Err(ref e) = res {
+        logger::error("cmd", format!("open_repo failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
 fn refresh_repo(repo_path: String) -> Result<RepoInfo, String> {
+    logger::info("cmd", format!("refresh_repo repo_path={repo_path}"));
     inspect_repo(&repo_path)
 }
 
 #[tauri::command]
 async fn fetch_repo_cmd(repo_path: String) -> Result<RepoInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || fetch_repo(&repo_path))
+    logger::info("cmd", format!("fetch_repo_cmd repo_path={repo_path}"));
+    let res = tauri::async_runtime::spawn_blocking(move || fetch_repo(&repo_path))
         .await
-        .map_err(|e| format!("Task join error: {e}"))?
+        .map_err(|e| format!("Task join error: {e}"))?;
+    if let Err(ref e) = res {
+        logger::error("cmd", format!("fetch_repo_cmd failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
@@ -59,9 +93,14 @@ async fn checkout_branch_cmd(
 
 #[tauri::command]
 async fn push_branch_cmd(repo_path: String) -> Result<CommitResult, String> {
-    tauri::async_runtime::spawn_blocking(move || push_current_branch(&repo_path))
+    logger::info("cmd", format!("push_branch_cmd repo_path={repo_path}"));
+    let res = tauri::async_runtime::spawn_blocking(move || push_current_branch(&repo_path))
         .await
-        .map_err(|e| format!("Task join error: {e}"))?
+        .map_err(|e| format!("Task join error: {e}"))?;
+    if let Err(ref e) = res {
+        logger::error("cmd", format!("push_branch_cmd failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
@@ -69,9 +108,17 @@ async fn pull_branch_cmd(
     repo_path: String,
     branch: Option<String>,
 ) -> Result<MergeResult, String> {
-    tauri::async_runtime::spawn_blocking(move || pull_branch(&repo_path, branch.as_deref()))
+    logger::info(
+        "cmd",
+        format!("pull_branch_cmd repo_path={repo_path} branch={branch:?}"),
+    );
+    let res = tauri::async_runtime::spawn_blocking(move || pull_branch(&repo_path, branch.as_deref()))
         .await
-        .map_err(|e| format!("Task join error: {e}"))?
+        .map_err(|e| format!("Task join error: {e}"))?;
+    if let Err(ref e) = res {
+        logger::error("cmd", format!("pull_branch_cmd failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
@@ -364,9 +411,12 @@ fn save_resolved_file(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    logger::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            get_logs_cmd,
+            clear_logs_cmd,
             open_repo,
             refresh_repo,
             fetch_repo_cmd,

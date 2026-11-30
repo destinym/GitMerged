@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::Instant;
 
 use crate::diff3::{compute_two_way_diff, TwoWayDiffData};
+use crate::logger;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,19 +127,142 @@ fn git_command(repo_path: &str) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-c")
         .arg("core.quotepath=false");
-
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15");
-    }
-
     cmd
 }
 
+fn summarize_git_output(default_msg: &str, stdout: &str) -> String {
+    if stdout.contains("Already up to date") {
+        return "Already up to date".to_string();
+    }
+    if let Some(stat_line) = stdout
+        .lines()
+        .rev()
+        .map(|l| l.trim())
+        .find(|l| l.contains("file changed") || l.contains("files changed"))
+    {
+        return format!("{default_msg} ({stat_line})");
+    }
+    default_msg.to_string()
+}
+
+fn is_network_git_cmd(args: &[&str]) -> bool {
+    matches!(
+        args.first().copied(),
+        Some("fetch" | "pull" | "push" | "ls-remote" | "clone")
+    )
+}
+
+fn truncate_for_log(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        text.to_string()
+    } else {
+        let head: String = text.chars().take(max_chars).collect();
+        format!("{head}... [truncated, total {total} chars]")
+    }
+}
+
+fn exec_git(repo_path: &str, args: &[&str], extra_envs: &[(&str, &str)]) -> Result<Output, String> {
+    let is_network = is_network_git_cmd(args);
+    let cmd_display = format!("git {}", args.join(" "));
+
+    if is_network {
+        if let Ok(remotes_out) = git_command(repo_path).args(["remote", "-v"]).output() {
+            let remotes = String::from_utf8_lossy(&remotes_out.stdout)
+                .trim()
+                .replace('\n', " | ");
+            logger::info(
+                "git-net",
+                format!("START cwd={repo_path} cmd=\"{cmd_display}\" remotes=[{remotes}]"),
+            );
+        } else {
+            logger::info(
+                "git-net",
+                format!("START cwd={repo_path} cmd=\"{cmd_display}\""),
+            );
+        }
+    } else {
+        logger::info("git", format!("START cwd={repo_path} cmd=\"{cmd_display}\""));
+    }
+
+    let mut cmd = git_command(repo_path);
+    let mut has_custom_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some();
+    for (k, v) in extra_envs {
+        if *k == "GIT_SSH_COMMAND" {
+            has_custom_ssh = true;
+        }
+        cmd.env(k, v);
+    }
+
+    // Optional verbose SSH diagnostics when GITMERGED_SSH_DEBUG=1
+    if is_network && !has_custom_ssh && std::env::var("GITMERGED_SSH_DEBUG").ok().as_deref() == Some("1") {
+        cmd.env("GIT_SSH_COMMAND", "ssh -v");
+        logger::info("git-net", "Injected GIT_SSH_COMMAND=\"ssh -v\" (GITMERGED_SSH_DEBUG=1)");
+    }
+
+    let started = Instant::now();
+    let output = cmd.args(args).output().map_err(|e| {
+        let err_msg = format!("Failed to run {cmd_display}: {e}");
+        logger::error("git", &err_msg);
+        err_msg
+    })?;
+    let elapsed_ms = started.elapsed().as_millis();
+
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let tag = if is_network { "git-net" } else { "git" };
+
+    if output.status.success() {
+        logger::info(
+            tag,
+            format!(
+                "OK ({elapsed_ms}ms, status={}) cmd=\"{cmd_display}\"",
+                output.status
+            ),
+        );
+        if is_network {
+            let stdout_trimmed = stdout_raw.trim();
+            let stderr_trimmed = stderr_raw.trim();
+            if !stdout_trimmed.is_empty() {
+                logger::info(tag, format!("stdout:\n{stdout_trimmed}"));
+            }
+            if !stderr_trimmed.is_empty() {
+                logger::info(tag, format!("stderr:\n{stderr_trimmed}"));
+            }
+        }
+    } else {
+        logger::error(
+            tag,
+            format!(
+                "FAIL ({elapsed_ms}ms, status={}) cwd={repo_path} cmd=\"{cmd_display}\"",
+                output.status
+            ),
+        );
+        let stdout_trimmed = stdout_raw.trim();
+        let stderr_trimmed = stderr_raw.trim();
+        if !stdout_trimmed.is_empty() {
+            let text = if is_network {
+                stdout_trimmed.to_string()
+            } else {
+                truncate_for_log(stdout_trimmed, 1500)
+            };
+            logger::error(tag, format!("stdout:\n{text}"));
+        }
+        if !stderr_trimmed.is_empty() {
+            let text = if is_network {
+                stderr_trimmed.to_string()
+            } else {
+                truncate_for_log(stderr_trimmed, 3000)
+            };
+            logger::error(tag, format!("stderr:\n{text}"));
+        }
+    }
+
+    Ok(output)
+}
+
 fn run_git(repo_path: &str, args: &[&str]) -> Result<String, String> {
-    let output = git_command(repo_path)
-        .args(args)
-        .output()
-        .map_err(|e| format!("Failed to run git: {e}"))?;
+    let output = exec_git(repo_path, args, &[])?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -754,10 +879,17 @@ pub fn pull_branch(repo_path: &str, branch: Option<&str>) -> Result<MergeResult,
         .unwrap_or(&current_branch);
 
     if target == current_branch {
-        let output = git_command(repo_path)
-            .args(["pull", "--no-edit"])
-            .output()
-            .map_err(|e| format!("Failed to run git pull: {e}"))?;
+        // If user hasn't configured pull.rebase or pull.ff, default to --no-rebase (merge)
+        // so diverged branches reconcile cleanly (or enter the 3-way conflict resolver)
+        // instead of failing with Git 2.27+'s "Need to specify how to reconcile divergent branches".
+        let has_pull_strategy = run_git(repo_path, &["config", "--get", "pull.rebase"]).is_ok()
+            || run_git(repo_path, &["config", "--get", "pull.ff"]).is_ok();
+        let pull_args: &[&str] = if has_pull_strategy {
+            &["pull", "--no-edit"]
+        } else {
+            &["pull", "--no-rebase", "--no-edit"]
+        };
+        let output = exec_git(repo_path, pull_args, &[])?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -778,11 +910,7 @@ pub fn pull_branch(repo_path: &str, branch: Option<&str>) -> Result<MergeResult,
             };
             return Ok(MergeResult {
                 status: status.to_string(),
-                message: if combined.is_empty() {
-                    format!("Pulled '{target}'")
-                } else {
-                    combined
-                },
+                message: summarize_git_output(&format!("Pulled '{target}'"), &stdout),
                 repo,
             });
         }
@@ -834,10 +962,7 @@ pub fn pull_branch(repo_path: &str, branch: Option<&str>) -> Result<MergeResult,
 }
 
 pub fn merge_branch(repo_path: &str, target_branch: &str) -> Result<MergeResult, String> {
-    let output = git_command(repo_path)
-        .args(["merge", "--no-edit", target_branch])
-        .output()
-        .map_err(|e| format!("Failed to run git merge: {e}"))?;
+    let output = exec_git(repo_path, &["merge", "--no-edit", target_branch], &[])?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -858,11 +983,7 @@ pub fn merge_branch(repo_path: &str, target_branch: &str) -> Result<MergeResult,
         };
         return Ok(MergeResult {
             status: status.to_string(),
-            message: if combined.is_empty() {
-                format!("Merged {target_branch}")
-            } else {
-                combined
-            },
+            message: summarize_git_output(&format!("Merged '{target_branch}'"), &stdout),
             repo,
         });
     }
@@ -967,10 +1088,7 @@ pub fn stash_save(
 
 pub fn stash_apply(repo_path: &str, reference: &str, pop: bool) -> Result<MergeResult, String> {
     let sub = if pop { "pop" } else { "apply" };
-    let output = git_command(repo_path)
-        .args(["stash", sub, reference])
-        .output()
-        .map_err(|e| format!("Failed to run git stash {sub}: {e}"))?;
+    let output = exec_git(repo_path, &["stash", sub, reference], &[])?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -1076,14 +1194,7 @@ fn run_conflict_capable_git(
     ok_msg: String,
     conflict_prefix: &str,
 ) -> Result<MergeResult, String> {
-    let mut cmd = git_command(repo_path);
-    for (k, v) in extra_envs {
-        cmd.env(k, v);
-    }
-    let output = cmd
-        .args(args)
-        .output()
-        .map_err(|e| format!("Failed to run git {:?}: {e}", args))?;
+    let output = exec_git(repo_path, args, extra_envs)?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
