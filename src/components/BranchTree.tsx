@@ -190,6 +190,15 @@ export function BranchTree({
       const b = node.branch;
       const isSelected = activeCompareBranch === b.name || menuBranchName === b.name;
       const isMain = isMainBranch(node.name);
+      const showTrack = !b.isRemote && (b.behindCount > 0 || b.aheadCount > 0);
+      const trackParts: string[] = [];
+      if (!b.isRemote && b.behindCount > 0) {
+        trackParts.push(t("branch.behindHint", { count: b.behindCount }));
+      }
+      if (!b.isRemote && b.aheadCount > 0) {
+        trackParts.push(t("branch.aheadHint", { count: b.aheadCount }));
+      }
+      const trackTitle = trackParts.length > 0 ? `\n${trackParts.join(" · ")}` : "";
 
       return (
         <button
@@ -203,7 +212,7 @@ export function BranchTree({
             const rect = e.currentTarget.getBoundingClientRect();
             onOpenBranchMenu(b, { x: rect.right + 6, y: rect.top });
           }}
-          title={`${b.name} (${b.commitHash}) · ${b.commitDate}\n${b.subject}`}
+          title={`${b.name} (${b.commitHash}) · ${b.commitDate}\n${b.subject}${trackTitle}`}
         >
           {b.isCurrent ? (
             <Tag size={12} className="tree-head-icon" />
@@ -211,6 +220,20 @@ export function BranchTree({
             <GitBranch size={12} className="tree-branch-icon" />
           )}
           <span className="tree-label">{node.name}</span>
+          {showTrack && (
+            <span className="branch-track-badges">
+              {b.behindCount > 0 && (
+                <span className="branch-track-badge branch-behind-badge">
+                  ↓{b.behindCount}
+                </span>
+              )}
+              {b.aheadCount > 0 && (
+                <span className="branch-track-badge branch-ahead-badge">
+                  ↑{b.aheadCount}
+                </span>
+              )}
+            </span>
+          )}
           {b.isCurrent && <span className="current-pill">HEAD</span>}
           <ChevronRight size={12} className="tree-action-arrow" />
         </button>

@@ -59,6 +59,8 @@ export interface BranchEntry {
   commitHash: string;
   commitDate: string;
   subject: string;
+  aheadCount: number;
+  behindCount: number;
 }
 
 export interface RepoInfo {
@@ -68,6 +70,7 @@ export interface RepoInfo {
   isRebasing: boolean;
   changesCount: number;
   aheadCount: number;
+  behindCount: number;
   stashesCount: number;
   tagsCount: number;
   conflicts: ConflictFileEntry[];

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -44,7 +44,69 @@ type ActiveTab = "log" | "commit" | "compare" | "merge";
 
 const LAST_REPO_KEY = "gitmerged.lastRepoPath";
 const RECENT_REPOS_KEY = "gitmerged.recentRepos";
+const AUTO_FETCH_MINUTES_KEY = "gitmerged.autoFetchMinutes";
 const MAX_RECENT_REPOS = 12;
+const AUTO_FETCH_OPTIONS = [0, 1, 3, 5, 10] as const;
+type AutoFetchMinutes = (typeof AUTO_FETCH_OPTIONS)[number];
+const DEFAULT_AUTO_FETCH_MINUTES: AutoFetchMinutes = 3;
+const FOCUS_FETCH_COOLDOWN_MS = 60_000;
+
+function loadAutoFetchMinutes(): AutoFetchMinutes {
+  try {
+    const raw = localStorage.getItem(AUTO_FETCH_MINUTES_KEY);
+    if (raw !== null) {
+      const n = Number(raw);
+      if ((AUTO_FETCH_OPTIONS as readonly number[]).includes(n)) {
+        return n as AutoFetchMinutes;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_AUTO_FETCH_MINUTES;
+}
+
+function saveAutoFetchMinutes(minutes: AutoFetchMinutes) {
+  try {
+    localStorage.setItem(AUTO_FETCH_MINUTES_KEY, String(minutes));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function hasRemoteStateChanged(prev: RepoInfo, next: RepoInfo): boolean {
+  if (
+    prev.branch !== next.branch ||
+    prev.behindCount !== next.behindCount ||
+    prev.aheadCount !== next.aheadCount ||
+    prev.branches.length !== next.branches.length
+  ) {
+    return true;
+  }
+  for (let i = 0; i < prev.branches.length; i++) {
+    const a = prev.branches[i];
+    const b = next.branches[i];
+    if (
+      a.name !== b.name ||
+      a.isRemote !== b.isRemote ||
+      a.commitHash !== b.commitHash ||
+      a.aheadCount !== b.aheadCount ||
+      a.behindCount !== b.behindCount
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatSyncTime(ts: number | null, neverLabel: string): string {
+  if (!ts) return neverLabel;
+  return new Date(ts).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 
 function loadRecentRepos(): string[] {
   try {
@@ -80,6 +142,10 @@ export function App() {
 
   const [branchQuery, setBranchQuery] = useState("");
   const [fetching, setFetching] = useState(false);
+  const [autoFetching, setAutoFetching] = useState(false);
+  const [autoFetchMinutes, setAutoFetchMinutes] = useState<AutoFetchMinutes>(loadAutoFetchMinutes);
+  const [autoFetchMenuOpen, setAutoFetchMenuOpen] = useState(false);
+  const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(null);
   const [pullingTarget, setPullingTarget] = useState<string | null>(null);
   const [pushing, setPushing] = useState(false);
   const [mergingTarget, setMergingTarget] = useState<string | null>(null);
@@ -109,10 +175,11 @@ export function App() {
   } | null>(null);
 
   useEffect(() => {
-    if (!contextMenu && !repoMenuOpen) return;
+    if (!contextMenu && !repoMenuOpen && !autoFetchMenuOpen) return;
     const close = () => {
       setContextMenu(null);
       setRepoMenuOpen(false);
+      setAutoFetchMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
@@ -123,9 +190,103 @@ export function App() {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [contextMenu, repoMenuOpen]);
+  }, [contextMenu, repoMenuOpen, autoFetchMenuOpen]);
 
-  const bumpRefresh = () => setRefreshToken((n) => n + 1);
+  const bumpRefresh = useCallback(() => setRefreshToken((n) => n + 1), []);
+
+  const repoRef = useRef<RepoInfo | null>(null);
+  repoRef.current = repo;
+  const repoPathRef = useRef<string | null>(null);
+  repoPathRef.current = repo?.path ?? null;
+
+  const busyRef = useRef(false);
+  busyRef.current = Boolean(
+    fetching ||
+      pullingTarget !== null ||
+      pushing ||
+      mergingTarget !== null ||
+      completingMerge ||
+      repo?.isMerging ||
+      repo?.isRebasing
+  );
+
+  const silentFetchingRef = useRef(false);
+  const lastFetchedAtRef = useRef<number | null>(null);
+
+  const runSilentFetch = useCallback(
+    async (targetRepoPath?: string) => {
+      const path = targetRepoPath ?? repoPathRef.current;
+      if (!path || document.hidden || silentFetchingRef.current || busyRef.current) {
+        return;
+      }
+      silentFetchingRef.current = true;
+      setAutoFetching(true);
+      try {
+        const info = await invoke<RepoInfo>("fetch_repo_cmd", { repoPath: path });
+        if (repoPathRef.current !== path) return;
+        const now = Date.now();
+        lastFetchedAtRef.current = now;
+        setLastFetchedAt(now);
+        const prev = repoRef.current;
+        if (!prev || prev.path !== path || hasRemoteStateChanged(prev, info)) {
+          setRepo(info);
+          bumpRefresh();
+        }
+      } catch (e) {
+        console.warn("[GitMerged] auto-fetch failed:", e);
+      } finally {
+        silentFetchingRef.current = false;
+        setAutoFetching(false);
+      }
+    },
+    [bumpRefresh]
+  );
+
+  const handleSelectAutoFetch = (minutes: AutoFetchMinutes) => {
+    setAutoFetchMinutes(minutes);
+    saveAutoFetchMinutes(minutes);
+    setAutoFetchMenuOpen(false);
+  };
+
+  // Trigger an initial silent fetch when opening/switching repo
+  useEffect(() => {
+    lastFetchedAtRef.current = null;
+    setLastFetchedAt(null);
+    if (!repo?.path || autoFetchMinutes <= 0) return;
+    const path = repo.path;
+    const timer = window.setTimeout(() => {
+      void runSilentFetch(path);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [repo?.path, autoFetchMinutes > 0, runSilentFetch]);
+
+  // Periodic background fetch timer
+  useEffect(() => {
+    if (!repo?.path || autoFetchMinutes <= 0) return;
+    const intervalMs = autoFetchMinutes * 60_000;
+    const id = window.setInterval(() => {
+      void runSilentFetch();
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [repo?.path, autoFetchMinutes, runSilentFetch]);
+
+  // Catch-up silent fetch when window regains focus/visibility (with cooldown)
+  useEffect(() => {
+    if (!repo?.path || autoFetchMinutes <= 0) return;
+    const maybeFetchOnWake = () => {
+      if (document.hidden) return;
+      const last = lastFetchedAtRef.current ?? 0;
+      if (Date.now() - last >= FOCUS_FETCH_COOLDOWN_MS) {
+        void runSilentFetch();
+      }
+    };
+    window.addEventListener("focus", maybeFetchOnWake);
+    document.addEventListener("visibilitychange", maybeFetchOnWake);
+    return () => {
+      window.removeEventListener("focus", maybeFetchOnWake);
+      document.removeEventListener("visibilitychange", maybeFetchOnWake);
+    };
+  }, [repo?.path, autoFetchMinutes, runSilentFetch]);
 
   const recordOpenedRepo = (repoPath: string) => {
     try {
@@ -224,6 +385,9 @@ export function App() {
     try {
       const info = await invoke<RepoInfo>("fetch_repo_cmd", { repoPath: repo.path });
       console.info("[GitMerged] fetch success:", info.branch);
+      const now = Date.now();
+      lastFetchedAtRef.current = now;
+      setLastFetchedAt(now);
       setRepo(info);
       bumpRefresh();
       setNotice(t("notice.fetched"));
@@ -670,12 +834,22 @@ export function App() {
                 </button>
                 <div className="repo-header-btns" onClick={(e) => e.stopPropagation()}>
                   <button
-                    className="icon-btn has-tooltip"
+                    className={`icon-btn has-tooltip ${repo.behindCount > 0 ? "icon-btn-behind" : ""}`}
                     onClick={() => handlePullBranch()}
                     disabled={pullingTarget !== null || pushing || repo.isMerging}
-                    data-tooltip={t("tooltip.pullBranch", { branch: repo.branch })}
+                    data-tooltip={
+                      repo.behindCount > 0
+                        ? t("tooltip.pullBranchBehind", {
+                            branch: repo.branch,
+                            count: repo.behindCount,
+                          })
+                        : t("tooltip.pullBranch", { branch: repo.branch })
+                    }
                   >
                     <ArrowDownLeft size={14} className={pullingTarget ? "spin" : ""} />
+                    {repo.behindCount > 0 && (
+                      <span className="behind-dot">{repo.behindCount}</span>
+                    )}
                   </button>
                   <button
                     className={`icon-btn has-tooltip ${repo.aheadCount > 0 ? "icon-btn-ahead" : ""}`}
@@ -701,7 +875,7 @@ export function App() {
                     disabled={fetching}
                     data-tooltip={t("tooltip.fetchAll")}
                   >
-                    <CloudDownload size={13} className={fetching ? "spin" : ""} />
+                    <CloudDownload size={13} className={fetching || autoFetching ? "spin" : ""} />
                   </button>
                   <button
                     className="icon-btn has-tooltip tooltip-right"
@@ -1000,6 +1174,77 @@ export function App() {
                 </button>
               )}
               <div className="top-tabs-spacer" />
+              <div className="autofetch-wrap" onClick={(e) => e.stopPropagation()}>
+                <button
+                  className={`lang-btn autofetch-btn has-tooltip tooltip-right ${
+                    autoFetchMinutes > 0 ? "is-on" : ""
+                  }`}
+                  onClick={() => {
+                    setContextMenu(null);
+                    setRepoMenuOpen(false);
+                    setAutoFetchMenuOpen((v) => !v);
+                  }}
+                  data-tooltip={
+                    autoFetching
+                      ? t("autofetch.syncing")
+                      : autoFetchMinutes > 0
+                        ? t("autofetch.tooltipOn", {
+                            minutes: autoFetchMinutes,
+                            time: formatSyncTime(lastFetchedAt, t("autofetch.never")),
+                          })
+                        : t("autofetch.tooltipOff")
+                  }
+                >
+                  <CloudDownload
+                    size={12}
+                    className={autoFetching || fetching ? "spin" : ""}
+                  />
+                  <span>
+                    {autoFetchMinutes > 0
+                      ? t("autofetch.shortInterval", { minutes: autoFetchMinutes })
+                      : t("autofetch.shortOff")}
+                  </span>
+                  <ChevronDown size={11} className="muted-icon" />
+                </button>
+                {autoFetchMenuOpen && (
+                  <div className="autofetch-menu">
+                    <div className="repo-dropdown-header">{t("autofetch.title")}</div>
+                    {AUTO_FETCH_OPTIONS.map((mins) => (
+                      <button
+                        key={mins}
+                        className={`context-menu-item ${
+                          autoFetchMinutes === mins ? "autofetch-active" : ""
+                        }`}
+                        onClick={() => handleSelectAutoFetch(mins)}
+                      >
+                        <Check
+                          size={12}
+                          className={
+                            autoFetchMinutes === mins ? "icon-accent" : "icon-placeholder"
+                          }
+                        />
+                        <span>
+                          {mins === 0
+                            ? t("autofetch.off")
+                            : t("autofetch.interval", { minutes: mins })}
+                        </span>
+                      </button>
+                    ))}
+                    <div className="context-menu-sep" />
+                    <button
+                      className="context-menu-item"
+                      disabled={fetching}
+                      onClick={() => {
+                        setAutoFetchMenuOpen(false);
+                        void handleFetch();
+                      }}
+                    >
+                      <RefreshCw size={12} className={fetching ? "spin" : ""} />
+                      <span>{t("autofetch.fetchNow")}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 className="lang-btn has-tooltip tooltip-right"
                 onClick={toggleLocale}

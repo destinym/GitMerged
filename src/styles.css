@@ -1737,6 +1737,87 @@ body,
   line-height: 1;
 }
 
+.icon-btn-behind {
+  color: #66d983;
+  gap: 2px;
+  padding: 3px 5px;
+  background: rgba(89, 204, 116, 0.16);
+}
+
+.behind-dot {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.branch-track-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  margin-left: 4px;
+}
+
+.branch-track-badge {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.branch-behind-badge {
+  color: #66d983;
+  background: rgba(89, 204, 116, 0.16);
+}
+
+.branch-ahead-badge {
+  color: #8ab4ff;
+  background: rgba(53, 116, 240, 0.16);
+}
+
+.autofetch-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-right: 6px;
+}
+
+.autofetch-btn.is-on {
+  color: var(--text-primary);
+  border-color: rgba(89, 204, 116, 0.35);
+}
+
+.autofetch-btn.is-on svg:first-child {
+  color: #66d983;
+}
+
+.autofetch-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  min-width: 156px;
+  z-index: 1200;
+  background: #2b2d30;
+  border: 1px solid #43454a;
+  border-radius: 7px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.autofetch-active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.icon-placeholder {
+  opacity: 0;
+}
+
 .repo-dropdown {
   position: absolute;
   top: calc(100% + 4px);

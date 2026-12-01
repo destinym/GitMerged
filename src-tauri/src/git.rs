@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -16,6 +17,7 @@ pub struct RepoInfo {
     pub is_rebasing: bool,
     pub changes_count: usize,
     pub ahead_count: usize,
+    pub behind_count: usize,
     pub stashes_count: usize,
     pub tags_count: usize,
     pub conflicts: Vec<ConflictFileEntry>,
@@ -80,6 +82,8 @@ pub struct BranchEntry {
     pub commit_hash: String,
     pub commit_date: String,
     pub subject: String,
+    pub ahead_count: usize,
+    pub behind_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +307,10 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
+    let behind_count = run_git(&root, &["rev-list", "--count", "HEAD..@{upstream}"])
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
     let branches = list_branches(&root)?;
 
     Ok(RepoInfo {
@@ -312,6 +320,7 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
         is_rebasing,
         changes_count,
         ahead_count,
+        behind_count,
         stashes_count,
         tags_count,
         conflicts,
@@ -331,23 +340,61 @@ fn check_is_rebasing(repo_path: &str) -> bool {
     false
 }
 
+fn parse_upstream_track(track: &str) -> (usize, usize) {
+    let trimmed = track.trim();
+    if trimmed.is_empty() {
+        return (0, 0);
+    }
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    for part in inner.split(',') {
+        let p = part.trim();
+        if let Some(n) = p.strip_prefix("ahead ") {
+            if let Ok(v) = n.trim().parse::<usize>() {
+                ahead = v;
+            }
+        } else if let Some(n) = p.strip_prefix("behind ") {
+            if let Ok(v) = n.trim().parse::<usize>() {
+                behind = v;
+            }
+        }
+    }
+    (ahead, behind)
+}
+
 pub fn list_branches(repo_path: &str) -> Result<Vec<BranchEntry>, String> {
-    let format = "%(refname)\t%(refname:short)\t%(HEAD)\t%(objectname:short)\t%(committerdate:relative)\t%(contents:subject)";
-    let output = run_git(
+    let format = "%(refname)\t%(refname:short)\t%(HEAD)\t%(objectname:short)\t%(committerdate:relative)\t%(upstream:track)\t%(contents:subject)";
+    let format_arg = format!("--format={format}");
+    let out = exec_git(
         repo_path,
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            &format!("--format={format}"),
+            &format_arg,
             "refs/heads",
             "refs/remotes",
         ],
+        &[("LC_ALL", "C")],
     )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git for-each-ref exited with {}", out.status)
+        } else {
+            stderr
+        });
+    }
+    let output = String::from_utf8_lossy(&out.stdout);
 
     let mut branches = Vec::new();
     for line in output.lines() {
-        let parts: Vec<&str> = line.splitn(6, '\t').collect();
-        if parts.len() < 6 {
+        let parts: Vec<&str> = line.splitn(7, '\t').collect();
+        if parts.len() < 7 {
             continue;
         }
         let full_ref = parts[0];
@@ -355,22 +402,35 @@ pub fn list_branches(repo_path: &str) -> Result<Vec<BranchEntry>, String> {
             continue;
         }
         let is_remote = full_ref.starts_with("refs/remotes/");
+        let (ahead_count, behind_count) = if is_remote {
+            (0, 0)
+        } else {
+            parse_upstream_track(parts[5])
+        };
         branches.push(BranchEntry {
             name: parts[1].to_string(),
             is_remote,
             is_current: parts[2].trim() == "*",
             commit_hash: parts[3].to_string(),
             commit_date: parts[4].to_string(),
-            subject: parts[5].to_string(),
+            subject: parts[6].to_string(),
+            ahead_count,
+            behind_count,
         });
     }
 
     Ok(branches)
 }
 
-pub fn list_working_changes(repo_path: &str) -> Result<Vec<WorkingChangeEntry>, String> {
-    let output = run_git(repo_path, &["status", "--porcelain=v1", "-uall"])?;
-    let mut changes = Vec::new();
+struct PorcelainEntry {
+    x: char,
+    y: char,
+    path: String,
+    old_path: Option<String>,
+}
+
+fn parse_porcelain_status(output: &str) -> Vec<PorcelainEntry> {
+    let mut entries = Vec::new();
 
     for line in output.lines() {
         if line.len() < 4 {
@@ -382,16 +442,39 @@ pub fn list_working_changes(repo_path: &str) -> Result<Vec<WorkingChangeEntry>, 
             continue;
         }
 
+        let mut chars = xy.chars();
+        let x = chars.next().unwrap_or(' ');
+        let y = chars.next().unwrap_or(' ');
+
         let raw_path = line[3..].trim();
-        let file_path = if let Some((_, new_part)) = raw_path.split_once(" -> ") {
-            new_part.trim().trim_matches('"').to_string()
+        let (old_path, path) = if let Some((old_part, new_part)) = raw_path.split_once(" -> ") {
+            (
+                Some(old_part.trim().trim_matches('"').to_string()),
+                new_part.trim().trim_matches('"').to_string(),
+            )
         } else {
-            raw_path.trim_matches('"').to_string()
+            (None, raw_path.trim_matches('"').to_string())
         };
 
-        if xy == "??" {
+        entries.push(PorcelainEntry {
+            x,
+            y,
+            path,
+            old_path,
+        });
+    }
+
+    entries
+}
+
+pub fn list_working_changes(repo_path: &str) -> Result<Vec<WorkingChangeEntry>, String> {
+    let output = run_git(repo_path, &["status", "--porcelain=v1", "-uall"])?;
+    let mut changes = Vec::new();
+
+    for entry in parse_porcelain_status(&output) {
+        if entry.x == '?' && entry.y == '?' {
             changes.push(WorkingChangeEntry {
-                path: file_path,
+                path: entry.path,
                 status: "U".to_string(),
                 staged: false,
                 unstaged: true,
@@ -399,20 +482,17 @@ pub fn list_working_changes(repo_path: &str) -> Result<Vec<WorkingChangeEntry>, 
             continue;
         }
 
-        let mut chars = xy.chars();
-        let x = chars.next().unwrap_or(' ');
-        let y = chars.next().unwrap_or(' ');
-        let status = if x != ' ' {
-            x.to_string()
+        let status = if entry.x != ' ' {
+            entry.x.to_string()
         } else {
-            y.to_string()
+            entry.y.to_string()
         };
 
         changes.push(WorkingChangeEntry {
-            path: file_path,
+            path: entry.path,
             status,
-            staged: x != ' ',
-            unstaged: y != ' ',
+            staged: entry.x != ' ',
+            unstaged: entry.y != ' ',
         });
     }
 
@@ -455,30 +535,70 @@ pub fn commit_changes(
         return Err("No files selected to commit".to_string());
     }
 
-    if !files.is_empty() {
-        let mut add_args: Vec<&str> = vec!["add", "--"];
-        for f in files {
-            add_args.push(f.as_str());
-        }
-        run_git(repo_path, &add_args)?;
-    }
+    let mut has_unselected_staged = false;
+    let mut commit_paths: Vec<String> = Vec::new();
 
-    if amend {
-        let mut commit_args: Vec<&str> = vec!["commit", "--amend", "-m", trimmed_msg];
-        if !files.is_empty() {
-            commit_args.push("--");
-            for f in files {
-                commit_args.push(f.as_str());
+    if !files.is_empty() {
+        let status_out = run_git(repo_path, &["status", "--porcelain=v1", "-uall"])?;
+        let porcelain = parse_porcelain_status(&status_out);
+        let selected_set: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
+
+        has_unselected_staged = porcelain.iter().any(|entry| {
+            entry.x != ' ' && entry.x != '?' && !selected_set.contains(entry.path.as_str())
+        });
+
+        let mut files_to_stage: Vec<&str> = Vec::new();
+        for f in files {
+            let matching: Vec<&PorcelainEntry> =
+                porcelain.iter().filter(|e| e.path == *f).collect();
+
+            // Only run `git add` when the file actually has unstaged/untracked changes.
+            // Already-staged deletions (`D `), whether from `git rm` or `git rm --cached`,
+            // fail or get re-added if passed to `git add -- <file>`.
+            let needs_stage = if matching.is_empty() {
+                Path::new(repo_path).join(f).exists()
+            } else {
+                matching.iter().any(|e| (e.x == '?' && e.y == '?') || e.y != ' ')
+            };
+
+            if needs_stage {
+                files_to_stage.push(f.as_str());
+            }
+
+            if has_unselected_staged {
+                for e in &matching {
+                    if let Some(old) = &e.old_path {
+                        if !commit_paths.contains(old) {
+                            commit_paths.push(old.clone());
+                        }
+                    }
+                }
+                if !commit_paths.contains(f) {
+                    commit_paths.push(f.clone());
+                }
             }
         }
-        run_git(repo_path, &commit_args)?;
-    } else {
-        let mut commit_args: Vec<&str> = vec!["commit", "-m", trimmed_msg, "--"];
-        for f in files {
-            commit_args.push(f.as_str());
+
+        if !files_to_stage.is_empty() {
+            let mut add_args: Vec<&str> = vec!["add", "--"];
+            add_args.extend(files_to_stage);
+            run_git(repo_path, &add_args)?;
         }
-        run_git(repo_path, &commit_args)?;
     }
+
+    let mut commit_args: Vec<&str> = vec!["commit"];
+    if amend {
+        commit_args.push("--amend");
+    }
+    commit_args.push("-m");
+    commit_args.push(trimmed_msg);
+    if has_unselected_staged && !commit_paths.is_empty() {
+        commit_args.push("--");
+        for p in &commit_paths {
+            commit_args.push(p.as_str());
+        }
+    }
+    run_git(repo_path, &commit_args)?;
 
     let mut summary = if amend {
         "Amended last commit".to_string()
@@ -602,8 +722,16 @@ pub fn discard_file_changes(
             fs::remove_file(&full_path)
                 .map_err(|e| format!("Failed to remove {}: {e}", full_path.display()))?;
         }
-    } else {
+    } else if run_git(repo_path, &["cat-file", "-e", &format!("HEAD:{file_path}")]).is_ok() {
         run_git(repo_path, &["checkout", "HEAD", "--", file_path])?;
+    } else {
+        // Staged new file not present in HEAD: unstage and remove from working tree
+        run_git(repo_path, &["rm", "--cached", "-f", "--", file_path])?;
+        let full_path = Path::new(repo_path).join(file_path);
+        if full_path.exists() {
+            fs::remove_file(&full_path)
+                .map_err(|e| format!("Failed to remove {}: {e}", full_path.display()))?;
+        }
     }
     inspect_repo(repo_path)
 }
@@ -1413,5 +1541,214 @@ mod tests {
         assert_eq!(files[2].status, "R");
         assert_eq!(files[2].old_path.as_deref(), Some("src/old.rs"));
         assert_eq!(files[2].path, "src/renamed.rs");
+    }
+
+    fn init_temp_repo(name: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gitmerged-test-{name}-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.to_string_lossy().to_string();
+        run_git(&p, &["init"]).unwrap();
+        run_git(&p, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(&p, &["config", "user.name", "Test User"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn commit_handles_staged_unstaged_and_cached_deletions() {
+        let dir = init_temp_repo("deletions");
+        let p = dir.to_string_lossy().to_string();
+
+        // Initial commit with 4 files
+        fs::create_dir_all(dir.join(".datus/skills")).unwrap();
+        fs::write(dir.join(".datus/skills/.install-meta.json"), "{}\n").unwrap();
+        fs::write(dir.join("unstaged-del.txt"), "bye\n").unwrap();
+        fs::write(dir.join("cached-del.txt"), "keep-local\n").unwrap();
+        fs::write(dir.join("keep.txt"), "v1\n").unwrap();
+        run_git(&p, &["add", "."]).unwrap();
+        run_git(&p, &["commit", "-m", "init"]).unwrap();
+
+        // 1) Staged deletion (git rm) + unstaged modification + unchecked unstaged file
+        run_git(&p, &["rm", ".datus/skills/.install-meta.json"]).unwrap();
+        fs::write(dir.join("keep.txt"), "v2\n").unwrap();
+        fs::write(dir.join("unselected.txt"), "ignore me\n").unwrap();
+
+        commit_changes(
+            &p,
+            &[
+                ".datus/skills/.install-meta.json".to_string(),
+                "keep.txt".to_string(),
+            ],
+            "delete meta and update keep",
+            false,
+            false,
+        )
+        .expect("staged deletion commit should succeed");
+
+        assert!(run_git(&p, &["cat-file", "-e", "HEAD:.datus/skills/.install-meta.json"]).is_err());
+        let remaining = list_working_changes(&p).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, "unselected.txt");
+
+        // 2) Unstaged deletion (fs::remove_file)
+        fs::remove_file(dir.join("unstaged-del.txt")).unwrap();
+        commit_changes(
+            &p,
+            &["unstaged-del.txt".to_string()],
+            "delete unstaged file",
+            false,
+            false,
+        )
+        .expect("unstaged deletion commit should succeed");
+        assert!(run_git(&p, &["cat-file", "-e", "HEAD:unstaged-del.txt"]).is_err());
+
+        // 3) Cached deletion (git rm --cached) + .gitignore while file remains on disk
+        fs::write(dir.join(".gitignore"), "cached-del.txt\n").unwrap();
+        run_git(&p, &["rm", "--cached", "cached-del.txt"]).unwrap();
+        commit_changes(
+            &p,
+            &["cached-del.txt".to_string(), ".gitignore".to_string()],
+            "untrack cached-del",
+            false,
+            false,
+        )
+        .expect("git rm --cached commit should succeed");
+        assert!(run_git(&p, &["cat-file", "-e", "HEAD:cached-del.txt"]).is_err());
+        assert!(dir.join("cached-del.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_preserves_unselected_staged_file_alongside_staged_deletion() {
+        let dir = init_temp_repo("unselected-staged");
+        let p = dir.to_string_lossy().to_string();
+
+        fs::write(dir.join("del.txt"), "gone\n").unwrap();
+        fs::write(dir.join("other.txt"), "v1\n").unwrap();
+        run_git(&p, &["add", "."]).unwrap();
+        run_git(&p, &["commit", "-m", "init"]).unwrap();
+
+        run_git(&p, &["rm", "del.txt"]).unwrap();
+        fs::write(dir.join("other.txt"), "v2\n").unwrap();
+        run_git(&p, &["add", "other.txt"]).unwrap();
+
+        commit_changes(&p, &["del.txt".to_string()], "only delete del.txt", false, false)
+            .expect("commit with unselected staged file should succeed");
+
+        assert!(run_git(&p, &["cat-file", "-e", "HEAD:del.txt"]).is_err());
+        let remaining = list_working_changes(&p).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].path, "other.txt");
+        assert!(remaining[0].staged);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_handles_staged_deletion_and_staged_new_file() {
+        let dir = init_temp_repo("discard");
+        let p = dir.to_string_lossy().to_string();
+
+        fs::write(dir.join("tracked.txt"), "hello\n").unwrap();
+        run_git(&p, &["add", "."]).unwrap();
+        run_git(&p, &["commit", "-m", "init"]).unwrap();
+
+        // Discard staged deletion restores the file
+        run_git(&p, &["rm", "tracked.txt"]).unwrap();
+        discard_file_changes(&p, "tracked.txt", false).unwrap();
+        assert!(dir.join("tracked.txt").exists());
+        assert!(list_working_changes(&p).unwrap().is_empty());
+
+        // Discard staged new file removes it from index and disk
+        fs::write(dir.join("brand-new.txt"), "new\n").unwrap();
+        run_git(&p, &["add", "brand-new.txt"]).unwrap();
+        discard_file_changes(&p, "brand-new.txt", false).unwrap();
+        assert!(!dir.join("brand-new.txt").exists());
+        assert!(list_working_changes(&p).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_upstream_track_handles_all_formats() {
+        assert_eq!(parse_upstream_track(""), (0, 0));
+        assert_eq!(parse_upstream_track("[gone]"), (0, 0));
+        assert_eq!(parse_upstream_track("[ahead 3]"), (3, 0));
+        assert_eq!(parse_upstream_track("[behind 5]"), (0, 5));
+        assert_eq!(parse_upstream_track("[ahead 2, behind 7]"), (2, 7));
+        assert_eq!(parse_upstream_track("  [ahead 1, behind 4]  "), (1, 4));
+    }
+
+    #[test]
+    fn fetch_updates_behind_count_on_repo_and_branches() {
+        let base = std::env::temp_dir().join(format!(
+            "gitmerged-test-behind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let remote_dir = base.join("remote.git");
+        let work_a = base.join("work_a");
+        let work_b = base.join("work_b");
+        fs::create_dir_all(&remote_dir).unwrap();
+        fs::create_dir_all(&work_a).unwrap();
+
+        let remote_p = remote_dir.to_string_lossy().to_string();
+        let a_p = work_a.to_string_lossy().to_string();
+        let b_p = work_b.to_string_lossy().to_string();
+
+        run_git(&remote_p, &["init", "--bare"]).unwrap();
+        run_git(&a_p, &["init"]).unwrap();
+        run_git(&a_p, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(&a_p, &["config", "user.name", "Test User"]).unwrap();
+        fs::write(work_a.join("f.txt"), "v1\n").unwrap();
+        run_git(&a_p, &["add", "."]).unwrap();
+        run_git(&a_p, &["commit", "-m", "init"]).unwrap();
+        run_git(&a_p, &["remote", "add", "origin", &remote_p]).unwrap();
+        let default_branch = run_git(&a_p, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        run_git(&a_p, &["push", "-u", "origin", &default_branch]).unwrap();
+
+        // Clone into work_b and push two commits to remote
+        run_git(
+            &base.to_string_lossy(),
+            &["clone", &remote_p, &b_p],
+        )
+        .unwrap();
+        run_git(&b_p, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(&b_p, &["config", "user.name", "Test User"]).unwrap();
+        fs::write(work_b.join("f.txt"), "v2\n").unwrap();
+        run_git(&b_p, &["add", "."]).unwrap();
+        run_git(&b_p, &["commit", "-m", "remote commit 1"]).unwrap();
+        fs::write(work_b.join("f.txt"), "v3\n").unwrap();
+        run_git(&b_p, &["add", "."]).unwrap();
+        run_git(&b_p, &["commit", "-m", "remote commit 2"]).unwrap();
+        run_git(&b_p, &["push", "origin", &default_branch]).unwrap();
+
+        // Add one local commit on work_a so it is both ahead 1 and behind 2
+        fs::write(work_a.join("local.txt"), "local\n").unwrap();
+        run_git(&a_p, &["add", "."]).unwrap();
+        run_git(&a_p, &["commit", "-m", "local commit"]).unwrap();
+
+        let info = fetch_repo(&a_p).unwrap();
+        assert_eq!(info.ahead_count, 1);
+        assert_eq!(info.behind_count, 2);
+        let cur = info
+            .branches
+            .iter()
+            .find(|b| !b.is_remote && b.name == default_branch)
+            .expect("current local branch should exist");
+        assert_eq!(cur.ahead_count, 1);
+        assert_eq!(cur.behind_count, 2);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
