@@ -1918,13 +1918,15 @@ body,
   flex-direction: column;
   gap: 8px;
   background: #212327;
+  flex-shrink: 0;
+  min-height: 0;
 }
 
 .commit-textarea {
   width: 100%;
-  resize: vertical;
-  min-height: 76px;
-  max-height: 180px;
+  flex: 1;
+  resize: none;
+  min-height: 56px;
   padding: 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -3240,6 +3242,79 @@ body,
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+}
+
+.ai-preset-chips .btn-tiny {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ai-chip-selected {
+  background: rgba(53, 116, 240, 0.22);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ai-engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 132px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.ai-engine-badge:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.ai-engine-badge.is-cli {
+  border-color: rgba(89, 204, 116, 0.45);
+  background: rgba(89, 204, 116, 0.12);
+  color: #7ee29a;
+}
+
+:root[data-theme="light"] .ai-engine-badge.is-cli {
+  color: #1f7a38;
+  background: rgba(31, 122, 56, 0.1);
+}
+
+.ai-engine-badge.is-api {
+  border-color: rgba(155, 109, 255, 0.45);
+  background: rgba(155, 109, 255, 0.12);
+  color: #cfb7ff;
+}
+
+:root[data-theme="light"] .ai-engine-badge.is-api {
+  color: #6639ba;
+}
+
+.ai-engine-badge.is-off {
+  opacity: 0.72;
+}
+
+.ai-engine-badge-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-disabled-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
 }
 
 .ai-textarea {

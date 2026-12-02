@@ -46,13 +46,16 @@ import { StashTagsPanel } from "./components/StashTagsPanel";
 import { WorktreesPanel } from "./components/WorktreesPanel";
 import { SkillRunnerModal } from "./components/SkillRunnerModal";
 import {
+  AI_CONFIG_CHANGED_EVENT,
   AiSettingsModal,
+  getAiConfigSummary,
   loadActiveTemplateId,
   loadAiConfig,
   loadCommitTemplates,
   saveActiveTemplateId,
   saveAiConfig,
   saveCommitTemplates,
+  supportsSkills,
 } from "./components/AiSettingsModal";
 import { ResizeHandle, usePersistedSize } from "./components/ResizeHandle";
 import { useI18n } from "./i18n";
@@ -259,6 +262,15 @@ export function App() {
   const [autoFetchMenuOpen, setAutoFetchMenuOpen] = useState(false);
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [globalAiSettingsOpen, setGlobalAiSettingsOpen] = useState(false);
+  const [aiConfig, setAiConfig] = useState(loadAiConfig);
+  const aiSummary = getAiConfigSummary(aiConfig);
+  const canUseSkills = supportsSkills(aiConfig);
+
+  useEffect(() => {
+    const sync = () => setAiConfig(loadAiConfig());
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, sync);
+  }, []);
   const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(null);
   const [pullingTarget, setPullingTarget] = useState<string | null>(null);
   const [pushing, setPushing] = useState(false);
@@ -1404,16 +1416,21 @@ export function App() {
               <button
                 className="lang-btn has-tooltip tooltip-right"
                 onClick={() => setGlobalAiSettingsOpen(true)}
-                data-tooltip={t("ai.settingsBtn")}
+                data-tooltip={
+                  aiSummary.configured
+                    ? t("ai.currentEngine", { name: aiSummary.detail })
+                    : t("ai.settingsBtn")
+                }
                 style={{ marginRight: "6px" }}
               >
                 <Settings size={12} />
-                <span>AI</span>
+                <span>{aiSummary.configured ? aiSummary.label : "AI"}</span>
               </button>
               <button
                 className="lang-btn has-tooltip tooltip-right"
+                disabled={!canUseSkills}
                 onClick={() => setSkillModalOpen(true)}
-                data-tooltip={t("skills.title")}
+                data-tooltip={canUseSkills ? t("skills.title") : t("skills.cliOnlyTooltip")}
                 style={{ marginRight: "6px" }}
               >
                 <Zap size={12} />

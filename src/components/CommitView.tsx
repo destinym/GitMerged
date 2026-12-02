@@ -14,6 +14,7 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -41,15 +42,17 @@ import {
 } from "./FileChangeList";
 import { FileHistoryModal } from "./FileHistoryModal";
 import {
+  AI_CONFIG_CHANGED_EVENT,
   AiSettingsModal,
+  getAiConfigSummary,
   isAiConfigured,
   loadActiveTemplateId,
   loadAiConfig,
   loadCommitTemplates,
-  loadEnabledSkillPaths,
   saveActiveTemplateId,
   saveAiConfig,
   saveCommitTemplates,
+  supportsSkills,
 } from "./AiSettingsModal";
 import { AiOutputModal, SkillRunnerModal } from "./SkillRunnerModal";
 import { ResizeHandle, usePersistedSize } from "./ResizeHandle";
@@ -81,6 +84,12 @@ export function CommitView({
     180,
     560
   );
+  const [composerHeight, setComposerHeight] = usePersistedSize(
+    "gitmerged.layout.commitComposerHeight",
+    236,
+    175,
+    620
+  );
   const [fileViewMode, setFileViewMode] = useState<FileViewMode>(loadFileViewMode);
   const [historyFile, setHistoryFile] = useState<string | null>(null);
   const [aiConfig, setAiConfig] = useState<AiCommitConfig>(loadAiConfig);
@@ -96,6 +105,14 @@ export function CommitView({
   const reviewProgress = useAiProgress();
 
   const activeTemplate = templates.find((tpl) => tpl.id === activeTemplateId) ?? null;
+  const aiSummary = getAiConfigSummary(aiConfig);
+  const canUseSkills = supportsSkills(aiConfig);
+
+  useEffect(() => {
+    const sync = () => setAiConfig(loadAiConfig());
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, sync);
+  }, []);
 
   useEffect(() => {
     if (!tplMenuOpen) return;
@@ -146,7 +163,7 @@ export function CommitView({
         repoPath,
         files,
         template: activeTemplate?.content ?? null,
-        skillPaths: loadEnabledSkillPaths(),
+        skillPaths: [],
         config: freshConfig,
         progress: progressChannel,
       });
@@ -177,7 +194,7 @@ export function CommitView({
       const report = await invoke<string>("ai_review_changes_cmd", {
         repoPath,
         files,
-        skillPaths: loadEnabledSkillPaths(),
+        skillPaths: [],
         config: freshConfig,
         progress: progressChannel,
       });
@@ -491,7 +508,14 @@ export function CommitView({
               )}
             </div>
 
-            <div className="commit-composer">
+            <ResizeHandle
+              direction="vertical"
+              onDragDelta={(delta) => setComposerHeight((h) => h - delta)}
+              onDoubleClick={() => setComposerHeight(236)}
+              title={t("layout.dragResizeVertical")}
+            />
+
+            <div className="commit-composer" style={{ height: `${composerHeight}px` }}>
               <div className="commit-options-row">
                 <label className="modal-checkbox">
                   <input
@@ -501,17 +525,33 @@ export function CommitView({
                   />
                   <span>{t("commit.amend")}</span>
                 </label>
-                <button
-                  className="btn btn-sm"
-                  disabled={changes.length === 0 || submitting !== null || disabled}
-                  onClick={() => {
-                    setStashMsg(message.trim());
-                    setStashModal(true);
-                  }}
-                  title={t("stash.saveBtn")}
-                >
-                  <Archive size={11} /> {t("commit.stashBtn")}
-                </button>
+                <div className="inline-btns">
+                  <button
+                    className={`ai-engine-badge ${aiSummary.configured ? (aiSummary.isCli ? "is-cli" : "is-api") : "is-off"}`}
+                    onClick={() => setAiModalTab("ai")}
+                    title={
+                      aiSummary.configured
+                        ? t("ai.currentEngine", { name: aiSummary.detail })
+                        : t("ai.notConfigured")
+                    }
+                  >
+                    {aiSummary.isCli ? <Terminal size={10} /> : <Sparkles size={10} />}
+                    <span className="ai-engine-badge-label">
+                      {aiSummary.configured ? aiSummary.label : t("ai.notConfiguredShort")}
+                    </span>
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    disabled={changes.length === 0 || submitting !== null || disabled}
+                    onClick={() => {
+                      setStashMsg(message.trim());
+                      setStashModal(true);
+                    }}
+                    title={t("stash.saveBtn")}
+                  >
+                    <Archive size={11} /> {t("commit.stashBtn")}
+                  </button>
+                </div>
               </div>
               <div className="commit-ai-bar">
                 <button
@@ -544,8 +584,9 @@ export function CommitView({
 
                 <button
                   className="icon-btn"
+                  disabled={!canUseSkills}
                   onClick={() => setSkillRunnerPath(null)}
-                  title={t("skills.title")}
+                  title={canUseSkills ? t("skills.title") : t("skills.cliOnlyTooltip")}
                 >
                   <Zap size={13} />
                 </button>

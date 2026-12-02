@@ -130,12 +130,52 @@ export function loadAiConfig(): AiCommitConfig {
   return { ...DEFAULT_AI_CONFIG };
 }
 
+export const AI_CONFIG_CHANGED_EVENT = "gitmerged:ai-config-changed";
+
 export function saveAiConfig(cfg: AiCommitConfig) {
   try {
     localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(cfg));
+    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
   } catch {
     // ignore
   }
+}
+
+export function supportsSkills(cfg: AiCommitConfig): boolean {
+  return cfg.provider === "cli";
+}
+
+export function getAiConfigSummary(cfg: AiCommitConfig): {
+  label: string;
+  detail: string;
+  isCli: boolean;
+  configured: boolean;
+} {
+  const configured = isAiConfigured(cfg);
+  if (cfg.provider === "cli") {
+    const cmd = cfg.cliCommand.trim();
+    const bin = cmd.split(/\s+/)[0]?.toLowerCase() ?? "";
+    const labelMap: Record<string, string> = {
+      agy: "Antigravity CLI",
+      claude: "Claude CLI",
+      opencode: "OpenCode CLI",
+      codex: "Codex CLI",
+      ollama: "Ollama CLI",
+    };
+    const label = labelMap[bin] ?? (bin ? `${bin} CLI` : "CLI");
+    return { label, detail: cmd || label, isCli: true, configured };
+  }
+  if (cfg.provider === "anthropic") {
+    const model = cfg.model.trim() || "Claude API";
+    return { label: model, detail: `Anthropic · ${model}`, isCli: false, configured };
+  }
+  const model = cfg.model.trim() || "OpenAI API";
+  return {
+    label: model,
+    detail: cfg.baseUrl.trim() ? `${model} (${cfg.baseUrl.trim()})` : model,
+    isCli: false,
+    configured,
+  };
 }
 
 export function isAiConfigured(cfg: AiCommitConfig): boolean {
@@ -265,12 +305,28 @@ export function AiSettingsModal({
   const [newContent, setNewContent] = useState("");
   const [skills, setSkills] = useState<SkillEntry[]>([]);
   const [loadingSkills, setLoadingSkills] = useState(false);
-  const [enabledSkills, setEnabledSkills] = useState<string[]>(loadEnabledSkillPaths);
   const [defaultSkillPath, setDefaultSkillPath] = useState<string | null>(loadDefaultSkillPath);
   const [prTemplate, setPrTemplate] = useState<string>(loadPrTemplate);
   const [extraDirsText, setExtraDirsText] = useState<string>(() =>
     loadExtraSkillDirs().join("\n")
   );
+  const canUseSkills = supportsSkills(draft);
+  const draftSummary = getAiConfigSummary(draft);
+
+  const cliBinOf = (cmd: string) => cmd.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  const isPresetSelected = (patch: Partial<AiCommitConfig>) => {
+    if (patch.provider !== draft.provider) return false;
+    if (patch.provider === "cli") {
+      const target = (patch.cliCommand ?? "").trim();
+      const cur = draft.cliCommand.trim();
+      return cur === target || (cliBinOf(cur) !== "" && cliBinOf(cur) === cliBinOf(target));
+    }
+    return (patch.baseUrl ?? "").trim() === draft.baseUrl.trim();
+  };
+  const isCliSelected = (cli: { command: string }) => {
+    const cur = draft.cliCommand.trim();
+    return cur === cli.command || (cliBinOf(cur) !== "" && cliBinOf(cur) === cliBinOf(cli.command));
+  };
 
   const handlePrTemplateChange = (val: string) => {
     setPrTemplate(val);
@@ -343,18 +399,10 @@ export function AiSettingsModal({
   };
 
   useEffect(() => {
-    if (tab === "skills") {
+    if (tab === "skills" && canUseSkills) {
       scanSkills();
     }
-  }, [tab]);
-
-  const toggleSkillEnabled = (path: string) => {
-    setEnabledSkills((prev) => {
-      const next = prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path];
-      saveEnabledSkillPaths(next);
-      return next;
-    });
-  };
+  }, [tab, canUseSkills]);
 
   const handleSaveExtraDirs = () => {
     const dirs = extraDirsText
@@ -447,15 +495,19 @@ export function AiSettingsModal({
               <div className="ai-preset-row">
                 <span className="modal-label">{t("ai.quickPresets")}</span>
                 <div className="ai-preset-chips">
-                  {PRESETS.map((p) => (
-                    <button
-                      key={p.label}
-                      className="btn-tiny"
-                      onClick={() => setDraft((prev) => ({ ...prev, ...p.patch }))}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
+                  {PRESETS.map((p) => {
+                    const selected = isPresetSelected(p.patch);
+                    return (
+                      <button
+                        key={p.label}
+                        className={`btn-tiny ${selected ? "ai-chip-selected" : ""}`}
+                        onClick={() => setDraft((prev) => ({ ...prev, ...p.patch }))}
+                      >
+                        {selected && <Check size={10} />}
+                        {p.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -478,23 +530,34 @@ export function AiSettingsModal({
                 <>
                   {detectedClis.length > 0 && (
                     <div className="ai-preset-chips">
-                      {detectedClis.map((cli) => (
-                        <button
-                          key={cli.id}
-                          className="btn-tiny"
-                          style={{
-                            opacity: cli.available ? 1 : 0.45,
-                            borderColor: cli.available ? "rgba(89, 204, 116, 0.45)" : undefined,
-                          }}
-                          onClick={() =>
-                            setDraft((prev) => ({ ...prev, cliCommand: cli.command }))
-                          }
-                          title={cli.available ? `${cli.label} (installed)` : `${cli.label} (not found in PATH)`}
-                        >
-                          {cli.available ? "● " : "○ "}
-                          {cli.label}
-                        </button>
-                      ))}
+                      {detectedClis.map((cli) => {
+                        const selected = isCliSelected(cli);
+                        return (
+                          <button
+                            key={cli.id}
+                            className={`btn-tiny ${selected ? "ai-chip-selected" : ""}`}
+                            style={{
+                              opacity: cli.available || selected ? 1 : 0.45,
+                              borderColor: selected
+                                ? undefined
+                                : cli.available
+                                  ? "rgba(89, 204, 116, 0.45)"
+                                  : undefined,
+                            }}
+                            onClick={() =>
+                              setDraft((prev) => ({ ...prev, cliCommand: cli.command }))
+                            }
+                            title={
+                              cli.available
+                                ? `${cli.label} (installed)`
+                                : `${cli.label} (not found in PATH)`
+                            }
+                          >
+                            {selected ? <Check size={10} /> : cli.available ? "● " : "○ "}
+                            {cli.label}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                   <label className="modal-field">
@@ -713,85 +776,93 @@ export function AiSettingsModal({
           </div>
         ) : (
           <div className="modal-body ai-settings-body">
-            <div className="skill-inject-hint">
-              {draft.provider === "cli" ? t("skills.cliModeHint") : t("skills.injectHint")}
-            </div>
-
-            <div className="tpl-list">
-              {loadingSkills ? (
-                <div className="empty-hint">
-                  <RefreshCw size={12} className="spin" />
-                </div>
-              ) : skills.length === 0 ? (
-                <div className="empty-hint">{t("skills.empty")}</div>
-              ) : (
-                skills.map((s) => {
-                  const isCliMode = draft.provider === "cli";
-                  const checked = !isCliMode && enabledSkills.includes(s.path);
-                  const isDefault = defaultSkillPath === s.path;
-                  return (
-                    <div
-                      key={s.path}
-                      className={`tpl-card ${checked || isDefault ? "is-active" : ""}`}
-                    >
-                      <div className="tpl-card-head">
-                        <label className="modal-checkbox">
-                          {!isCliMode && (
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleSkillEnabled(s.path)}
-                            />
-                          )}
-                          <span className="tpl-card-name">{s.name}</span>
-                          <span className="tree-count">{s.source}</span>
-                        </label>
-                        <div className="inline-btns">
-                          <button
-                            className={`btn-tiny ${isDefault ? "btn-tpl-active" : ""}`}
-                            onClick={() => toggleDefaultSkill(s.path)}
-                          >
-                            <Star size={10} />{" "}
-                            {isDefault ? t("skills.defaultBadge") : t("skills.setDefault")}
-                          </button>
-                          {onRunSkill && (
-                            <button
-                              className="btn-tiny"
-                              onClick={() => {
-                                onClose();
-                                onRunSkill(s.path);
-                              }}
-                            >
-                              <Play size={10} /> {t("skills.runNow")}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      {s.description && (
-                        <div className="skill-item-desc">{s.description}</div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            <div className="tpl-add-box">
-              <span className="modal-label">{t("skills.extraDirs")}</span>
-              <textarea
-                className="modal-input ai-textarea"
-                rows={2}
-                value={extraDirsText}
-                onChange={(e) => setExtraDirsText(e.target.value)}
-                placeholder="/path/to/custom/skills"
-              />
-              <div className="tpl-add-actions">
-                <span />
-                <button className="btn btn-sm" onClick={handleSaveExtraDirs}>
-                  <RefreshCw size={11} /> {t("skills.rescan")}
+            {!canUseSkills ? (
+              <div className="skill-disabled-box">
+                <div className="skill-inject-hint">{t("skills.injectHint")}</div>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    setDraft((prev) => ({ ...prev, provider: "cli" }));
+                    setTab("ai");
+                  }}
+                >
+                  <Sparkles size={12} /> {t("skills.switchToCli")}
                 </button>
               </div>
-            </div>
+            ) : (
+              <>
+                <div className="skill-inject-hint">
+                  {t("skills.cliModeHint", { cli: draftSummary.label })}
+                </div>
+
+                <div className="tpl-list">
+                  {loadingSkills ? (
+                    <div className="empty-hint">
+                      <RefreshCw size={12} className="spin" />
+                    </div>
+                  ) : skills.length === 0 ? (
+                    <div className="empty-hint">{t("skills.empty")}</div>
+                  ) : (
+                    skills.map((s) => {
+                      const isDefault = defaultSkillPath === s.path;
+                      return (
+                        <div
+                          key={s.path}
+                          className={`tpl-card ${isDefault ? "is-active" : ""}`}
+                        >
+                          <div className="tpl-card-head">
+                            <span className="modal-checkbox">
+                              <span className="tpl-card-name">{s.name}</span>
+                              <span className="tree-count">{s.source}</span>
+                            </span>
+                            <div className="inline-btns">
+                              <button
+                                className={`btn-tiny ${isDefault ? "btn-tpl-active" : ""}`}
+                                onClick={() => toggleDefaultSkill(s.path)}
+                              >
+                                <Star size={10} />{" "}
+                                {isDefault ? t("skills.defaultBadge") : t("skills.setDefault")}
+                              </button>
+                              {onRunSkill && (
+                                <button
+                                  className="btn-tiny"
+                                  onClick={() => {
+                                    onClose();
+                                    onRunSkill(s.path);
+                                  }}
+                                >
+                                  <Play size={10} /> {t("skills.runNow")}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {s.description && (
+                            <div className="skill-item-desc">{s.description}</div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="tpl-add-box">
+                  <span className="modal-label">{t("skills.extraDirs")}</span>
+                  <textarea
+                    className="modal-input ai-textarea"
+                    rows={2}
+                    value={extraDirsText}
+                    onChange={(e) => setExtraDirsText(e.target.value)}
+                    placeholder="/path/to/custom/skills"
+                  />
+                  <div className="tpl-add-actions">
+                    <span />
+                    <button className="btn btn-sm" onClick={handleSaveExtraDirs}>
+                      <RefreshCw size={11} /> {t("skills.rescan")}
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

@@ -24,10 +24,11 @@ import {
 } from "./FileChangeList";
 import { FileHistoryModal } from "./FileHistoryModal";
 import {
+  AI_CONFIG_CHANGED_EVENT,
   isAiConfigured,
   loadAiConfig,
-  loadEnabledSkillPaths,
   loadPrTemplate,
+  supportsSkills,
 } from "./AiSettingsModal";
 import { AiOutputModal, SkillRunnerModal } from "./SkillRunnerModal";
 import { ResizeHandle, usePersistedSize } from "./ResizeHandle";
@@ -62,7 +63,15 @@ export function BranchCompareView({
   const [generatingPr, setGeneratingPr] = useState(false);
   const [prOutput, setPrOutput] = useState<string | null>(null);
   const [skillModalOpen, setSkillModalOpen] = useState(false);
+  const [aiConfig, setAiConfig] = useState(loadAiConfig);
+  const canUseSkills = supportsSkills(aiConfig);
   const aiProgress = useAiProgress();
+
+  useEffect(() => {
+    const sync = () => setAiConfig(loadAiConfig());
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, sync);
+  }, []);
 
   const handleGeneratePr = async () => {
     if (generatingPr) return;
@@ -81,7 +90,7 @@ export function BranchCompareView({
         repoPath,
         targetBranch,
         prTemplate: prTpl ? prTpl : null,
-        skillPaths: loadEnabledSkillPaths(),
+        skillPaths: [],
         config: cfg,
         progress: progressChannel,
       });
@@ -218,8 +227,9 @@ export function BranchCompareView({
           </button>
           <button
             className="btn btn-sm"
+            disabled={!canUseSkills}
             onClick={() => setSkillModalOpen(true)}
-            title={t("skills.title")}
+            title={canUseSkills ? t("skills.title") : t("skills.cliOnlyTooltip")}
           >
             <Zap size={12} /> {t("skills.btn")}
           </button>

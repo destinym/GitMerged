@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Copy, ExternalLink, Play, RefreshCw, Sparkles, X, Zap } from "lucide-react";
+import { Check, Copy, ExternalLink, Play, RefreshCw, Sparkles, Terminal, X, Zap } from "lucide-react";
 import type { AiCommitConfig, SkillEntry } from "../types";
 import {
+  AI_CONFIG_CHANGED_EVENT,
+  getAiConfigSummary,
   isAiConfigured,
   loadAiConfig,
   loadDefaultSkillPath,
   loadExtraSkillDirs,
+  supportsSkills,
 } from "./AiSettingsModal";
 import { useI18n } from "../i18n";
 import { AiProgressPanel } from "./AiProgressPanel";
@@ -39,7 +42,16 @@ export function SkillRunnerModal({
   const [output, setOutput] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [aiConfig, setAiConfig] = useState<AiCommitConfig>(loadAiConfig);
   const aiProgress = useAiProgress();
+  const canUseSkills = supportsSkills(aiConfig);
+  const aiSummary = getAiConfigSummary(aiConfig);
+
+  useEffect(() => {
+    const sync = () => setAiConfig(loadAiConfig());
+    window.addEventListener(AI_CONFIG_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, sync);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -79,6 +91,10 @@ export function SkillRunnerModal({
   const handleRun = async () => {
     if (!selectedPath || !instruction.trim() || running) return;
     const cfg: AiCommitConfig = loadAiConfig();
+    if (!supportsSkills(cfg)) {
+      setError(t("skills.injectHint"));
+      return;
+    }
     if (!isAiConfigured(cfg)) {
       setError(t("ai.notConfigured"));
       onOpenAiSettings?.();
@@ -120,6 +136,12 @@ export function SkillRunnerModal({
           <div className="modal-title">
             <Zap size={14} className="icon-accent" />
             <span>{t("skills.title")}</span>
+            {canUseSkills && (
+              <span className="ai-engine-badge is-cli" title={aiSummary.detail}>
+                <Terminal size={10} />
+                <span className="ai-engine-badge-label">{aiSummary.label}</span>
+              </span>
+            )}
           </div>
           <button className="icon-btn" onClick={onClose}>
             <X size={14} />
@@ -127,7 +149,16 @@ export function SkillRunnerModal({
         </div>
 
         <div className="modal-body ai-settings-body">
-          {skills.length === 0 ? (
+          {!canUseSkills ? (
+            <div className="skill-disabled-box">
+              <div className="skill-inject-hint">{t("skills.injectHint")}</div>
+              {onOpenAiSettings && (
+                <button className="btn btn-sm btn-primary" onClick={onOpenAiSettings}>
+                  <Sparkles size={12} /> {t("skills.switchToCli")}
+                </button>
+              )}
+            </div>
+          ) : skills.length === 0 ? (
             <div className="empty-hint">{t("skills.empty")}</div>
           ) : (
             <>

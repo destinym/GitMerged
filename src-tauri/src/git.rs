@@ -1483,24 +1483,6 @@ fn clean_ai_commit_output(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn load_skill_instructions(skill_paths: &[String]) -> String {
-    let mut parts = Vec::new();
-    for p in skill_paths {
-        if let Ok(raw) = fs::read_to_string(p) {
-            let trimmed: String = raw.chars().take(4000).collect();
-            parts.push(format!("### Skill ({p})\n{trimmed}"));
-        }
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nFollow these user-enabled Agent Skills instructions when applicable:\n{}\n",
-            parts.join("\n\n")
-        )
-    }
-}
-
 fn invoke_ai_model(
     config: &AiCommitConfig,
     cwd: Option<&str>,
@@ -1668,7 +1650,7 @@ pub fn generate_ai_commit_message(
     repo_path: &str,
     files: &[String],
     template: Option<&str>,
-    skill_paths: &[String],
+    _skill_paths: &[String],
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
@@ -1693,17 +1675,11 @@ pub fn generate_ai_commit_message(
         format!("\nAdditional user instructions:\n{}\n", config.custom_prompt.trim())
     };
 
-    let skill_rule = if config.provider == "cli" {
-        String::new()
-    } else {
-        load_skill_instructions(skill_paths)
-    };
-
     let system_prompt = format!(
         "You are an expert software engineer writing git commit messages. \
          Output ONLY the final commit message text, with no markdown code fences, no explanations, and no preamble. \
          Do NOT call any tools, do NOT run shell commands, and do NOT ask follow-up questions. \
-         {lang_rule}{template_rule}{custom_rule}{skill_rule}"
+         {lang_rule}{template_rule}{custom_rule}"
     );
     let user_prompt = format!(
         "Generate a git commit message for the following code changes:\n\n{diff_text}"
@@ -1769,7 +1745,7 @@ pub fn ai_resolve_conflict(
 pub fn ai_review_changes(
     repo_path: &str,
     files: &[String],
-    skill_paths: &[String],
+    _skill_paths: &[String],
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
@@ -1779,11 +1755,6 @@ pub fn ai_review_changes(
     } else {
         "请使用清晰、结构化的中文 Markdown 输出审查结果。"
     };
-    let skill_rule = if config.provider == "cli" {
-        String::new()
-    } else {
-        load_skill_instructions(skill_paths)
-    };
 
     let system_prompt = format!(
         "You are a senior code reviewer performing a pre-commit review. Focus on real issues: \
@@ -1791,7 +1762,7 @@ pub fn ai_review_changes(
          2) Leftover debug logs/comments or unintended changes; \
          3) Security / hardcoded secrets / credentials. \
          Group findings by severity (High / Medium / Suggestion) with file names and concise actionable fixes. \
-         If everything looks clean, clearly say so. {lang_rule}{skill_rule}"
+         If everything looks clean, clearly say so. {lang_rule}"
     );
     let user_prompt = format!("Review the following pre-commit diff:\n\n{diff_text}");
 
@@ -1803,7 +1774,7 @@ pub fn ai_generate_pr(
     repo_path: &str,
     target_branch: &str,
     pr_template_override: Option<&str>,
-    skill_paths: &[String],
+    _skill_paths: &[String],
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
@@ -1861,14 +1832,8 @@ pub fn ai_generate_pr(
         Some(tpl) => format!("\nFollow this repository's PR template:\n---\n{tpl}\n---\n"),
         None => "\nInclude: `# PR 标题`, `## 变更背景与摘要`, `## 主要改动`, `## 测试验证`, `## 风险与注意事项`.\n".to_string(),
     };
-    let skill_rule = if config.provider == "cli" {
-        String::new()
-    } else {
-        load_skill_instructions(skill_paths)
-    };
-
     let system_prompt = format!(
-        "You are an expert engineer authoring a Pull Request description from `{current_branch}` into `{target_branch}`. {lang_rule}{tpl_rule}{skill_rule}"
+        "You are an expert engineer authoring a Pull Request description from `{current_branch}` into `{target_branch}`. {lang_rule}{tpl_rule}"
     );
     let user_prompt = format!(
         "=== Commits ({current_branch} vs {target_branch}) ===\n{commits_out}\n\n=== Diff Stat ===\n{stat_out}\n\n=== Diff Patch (truncated) ===\n{patch}"
@@ -2034,6 +1999,13 @@ pub fn run_skill(
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
+    if config.provider != "cli" {
+        return Err(
+            "Skills are only supported with a local system CLI provider (e.g. claude, agy, codex, opencode)."
+                .to_string(),
+        );
+    }
+
     let branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".to_string());
@@ -2050,35 +2022,23 @@ pub fn run_skill(
         "=== Git Context ===\nRepo Path: {repo_path}\nCurrent Branch: {branch}\n{files_note}\nRecent Commits:\n{recent}\nWorking Status:\n{status}\n\n=== User Instruction ===\n{instruction}"
     );
 
-    let raw = if config.provider == "cli" {
-        // External Agent CLI has its own native skill loader & tool execution;
-        // pass the skill name/path + Git context cleanly without duplicating full SKILL.md content.
-        let skill_name = Path::new(skill_path)
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("skill");
-        let cli_prompt = format!(
-            "Use the Agent Skill `{skill_name}` (definition: {skill_path}) to complete the following request.\n\n{git_context}"
-        );
-        call_ai_cli_in_dir(
-            &config.cli_command,
-            repo_path,
-            &cli_prompt,
-            config.cli_timeout_secs(),
-            progress,
-        )?
-    } else {
-        let skill_doc = fs::read_to_string(skill_path)
-            .map_err(|e| format!("Failed to read SKILL.md ({skill_path}): {e}"))?;
-        let system_prompt = format!(
-            "You are executing a user-selected Agent Skill from GitMerged.\n\
-             Skill file path: {skill_path}\n\
-             Follow the skill instructions carefully.\n\n\
-             === SKILL.md ===\n{skill_doc}"
-        );
-        invoke_ai_model(config, Some(repo_path), &system_prompt, &git_context, progress)?
-    };
+    // External Agent CLI has its own native skill loader & tool execution;
+    // pass the skill name/path + Git context cleanly without duplicating full SKILL.md content.
+    let skill_name = Path::new(skill_path)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("skill");
+    let cli_prompt = format!(
+        "Use the Agent Skill `{skill_name}` (definition: {skill_path}) to complete the following request.\n\n{git_context}"
+    );
+    let raw = call_ai_cli_in_dir(
+        &config.cli_command,
+        repo_path,
+        &cli_prompt,
+        config.cli_timeout_secs(),
+        progress,
+    )?;
     Ok(raw.trim().to_string())
 }
 
