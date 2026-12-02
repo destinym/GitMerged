@@ -3,19 +3,25 @@ mod git;
 mod logger;
 
 use serde::Serialize;
+use tauri::ipc::Channel;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::Emitter;
 
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
-    abort_merge, abort_rebase, checkout_branch, cherry_pick_commit, commit_changes,
-    compare_branches, compare_commits, complete_merge, continue_rebase, create_branch, create_tag,
-    delete_branch, delete_tag, discard_file_changes, fetch_repo, get_branch_file_diff,
-    get_commit_file_diff, get_commit_files, get_commits_file_diff, get_git_log,
-    get_last_commit_message, get_working_file_diff, inspect_repo, list_stashes, list_tags,
-    list_working_changes, merge_branch, pull_branch, push_current_branch, read_three_stages,
-    rebase_branch, rename_branch, reset_to_commit, revert_commit, run_interactive_rebase,
-    save_and_stage, stash_apply, stash_drop, stash_save, BranchCompareData, ChangedFile,
-    CommitEntry, CommitResult, MergeResult, RebasePlanItem, RepoInfo, StashEntry, TagEntry,
-    WorkingChangeEntry,
+    abort_merge, abort_rebase, ai_generate_pr, ai_resolve_conflict, ai_review_changes,
+    build_create_pr_url, checkout_branch, cherry_pick_commit, commit_changes, compare_branches, compare_commits,
+    complete_merge, continue_rebase, create_branch, create_tag, delete_branch, delete_tag,
+    discard_file_changes, discover_skills, detect_local_ai_clis, fetch_repo,
+    generate_ai_commit_message, get_branch_file_diff, get_commit_file_diff, get_commit_files,
+    get_commits_file_diff, get_file_blame, get_file_history, get_git_log, get_last_commit_message,
+    get_working_file_diff, inspect_repo, list_reflog, list_stashes, list_tags,
+    list_working_changes, list_worktrees, merge_branch, pull_branch, push_current_branch,
+    read_three_stages, rebase_branch, rename_branch, reset_to_commit, revert_commit,
+    revert_working_hunk, run_interactive_rebase, run_skill, save_and_stage, stash_apply,
+    stash_drop, stash_save, test_ai_connection, AiCommitConfig, AiConflictResolution, AiProgress, BlameLine, BranchCompareData,
+    ChangedFile, CommitEntry, CommitResult, DetectedCli, MergeResult, RebasePlanItem, ReflogEntry,
+    RepoInfo, SkillEntry, StashEntry, TagEntry, WorkingChangeEntry, WorktreeEntry,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,9 +98,16 @@ async fn checkout_branch_cmd(
 }
 
 #[tauri::command]
-async fn push_branch_cmd(repo_path: String) -> Result<CommitResult, String> {
-    logger::info("cmd", format!("push_branch_cmd repo_path={repo_path}"));
-    let res = tauri::async_runtime::spawn_blocking(move || push_current_branch(&repo_path))
+async fn push_branch_cmd(
+    repo_path: String,
+    force_with_lease: Option<bool>,
+) -> Result<CommitResult, String> {
+    let force = force_with_lease.unwrap_or(false);
+    logger::info(
+        "cmd",
+        format!("push_branch_cmd repo_path={repo_path} force_with_lease={force}"),
+    );
+    let res = tauri::async_runtime::spawn_blocking(move || push_current_branch(&repo_path, force))
         .await
         .map_err(|e| format!("Task join error: {e}"))?;
     if let Err(ref e) = res {
@@ -409,11 +422,350 @@ fn save_resolved_file(
     save_and_stage(&repo_path, &file_path, &content, stage)
 }
 
+#[tauri::command]
+async fn revert_working_hunk_cmd(
+    repo_path: String,
+    file_path: String,
+    left_start: usize,
+    left_end: usize,
+    right_start: usize,
+    right_end: usize,
+) -> Result<TwoWayDiffData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        revert_working_hunk(&repo_path, &file_path, left_start, left_end, right_start, right_end)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn file_history_cmd(
+    repo_path: String,
+    file_path: String,
+    limit: Option<usize>,
+) -> Result<Vec<CommitEntry>, String> {
+    get_file_history(&repo_path, &file_path, limit.unwrap_or(100))
+}
+
+#[tauri::command]
+fn file_blame_cmd(
+    repo_path: String,
+    file_path: String,
+    rev: Option<String>,
+) -> Result<Vec<BlameLine>, String> {
+    get_file_blame(&repo_path, &file_path, rev.as_deref())
+}
+
+#[tauri::command]
+fn reflog_list_cmd(repo_path: String, limit: Option<usize>) -> Result<Vec<ReflogEntry>, String> {
+    list_reflog(&repo_path, limit.unwrap_or(80))
+}
+
+#[tauri::command]
+fn worktree_list_cmd(repo_path: String) -> Result<Vec<WorktreeEntry>, String> {
+    list_worktrees(&repo_path)
+}
+
+#[tauri::command]
+async fn generate_ai_commit_cmd(
+    repo_path: String,
+    files: Vec<String>,
+    template: Option<String>,
+    skill_paths: Option<Vec<String>>,
+    config: AiCommitConfig,
+    progress: Channel<AiProgress>,
+) -> Result<String, String> {
+    let skills = skill_paths.unwrap_or_default();
+    logger::info(
+        "cmd",
+        format!(
+            "generate_ai_commit_cmd repo_path={repo_path} provider={} files={} skills={}",
+            config.provider,
+            files.len(),
+            skills.len()
+        ),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut on_progress = |p: &AiProgress| {
+            let _ = progress.send(p.clone());
+        };
+        generate_ai_commit_message(
+            &repo_path,
+            &files,
+            template.as_deref(),
+            &skills,
+            &config,
+            Some(&mut on_progress),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn ai_resolve_conflict_cmd(
+    file_path: String,
+    base_text: String,
+    ours_text: String,
+    theirs_text: String,
+    config: AiCommitConfig,
+    progress: Channel<AiProgress>,
+) -> Result<AiConflictResolution, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut on_progress = |p: &AiProgress| {
+            let _ = progress.send(p.clone());
+        };
+        ai_resolve_conflict(
+            &file_path,
+            &base_text,
+            &ours_text,
+            &theirs_text,
+            &config,
+            Some(&mut on_progress),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn ai_review_changes_cmd(
+    repo_path: String,
+    files: Vec<String>,
+    skill_paths: Option<Vec<String>>,
+    config: AiCommitConfig,
+    progress: Channel<AiProgress>,
+) -> Result<String, String> {
+    let skills = skill_paths.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut on_progress = |p: &AiProgress| {
+            let _ = progress.send(p.clone());
+        };
+        ai_review_changes(&repo_path, &files, &skills, &config, Some(&mut on_progress))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn ai_generate_pr_cmd(
+    repo_path: String,
+    target_branch: String,
+    pr_template: Option<String>,
+    skill_paths: Option<Vec<String>>,
+    config: AiCommitConfig,
+    progress: Channel<AiProgress>,
+) -> Result<String, String> {
+    let skills = skill_paths.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut on_progress = |p: &AiProgress| {
+            let _ = progress.send(p.clone());
+        };
+        ai_generate_pr(
+            &repo_path,
+            &target_branch,
+            pr_template.as_deref(),
+            &skills,
+            &config,
+            Some(&mut on_progress),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn discover_skills_cmd(
+    repo_path: Option<String>,
+    extra_dirs: Option<Vec<String>>,
+) -> Vec<SkillEntry> {
+    let dirs = extra_dirs.unwrap_or_default();
+    discover_skills(repo_path.as_deref(), &dirs)
+}
+
+#[tauri::command]
+async fn detect_ai_clis_cmd() -> Result<Vec<DetectedCli>, String> {
+    tauri::async_runtime::spawn_blocking(detect_local_ai_clis)
+        .await
+        .map_err(|e| format!("Task join error: {e}"))
+}
+
+#[tauri::command]
+async fn test_ai_connection_cmd(config: AiCommitConfig) -> Result<String, String> {
+    logger::info(
+        "cmd",
+        format!("test_ai_connection_cmd provider={}", config.provider),
+    );
+    tauri::async_runtime::spawn_blocking(move || test_ai_connection(&config))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+fn open_create_pr_cmd(
+    repo_path: String,
+    target_branch: String,
+    title: Option<String>,
+    body: Option<String>,
+) -> Result<String, String> {
+    let url = build_create_pr_url(&repo_path, &target_branch, title.as_deref(), body.as_deref())?;
+    open_external_url(&url);
+    Ok(url)
+}
+
+#[tauri::command]
+async fn run_skill_cmd(
+    repo_path: String,
+    skill_path: String,
+    instruction: String,
+    selected_files: Option<Vec<String>>,
+    config: AiCommitConfig,
+    progress: Channel<AiProgress>,
+) -> Result<String, String> {
+    let files = selected_files.unwrap_or_default();
+    logger::info(
+        "cmd",
+        format!("run_skill_cmd skill_path={skill_path} repo_path={repo_path}"),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut on_progress = |p: &AiProgress| {
+            let _ = progress.send(p.clone());
+        };
+        run_skill(
+            &repo_path,
+            &skill_path,
+            &instruction,
+            &files,
+            &config,
+            Some(&mut on_progress),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logger::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let open_settings = MenuItem::with_id(
+                app,
+                "menu-open-settings",
+                "AI & Templates Settings...",
+                true,
+                Some("CmdOrCtrl+,"),
+            )?;
+            let toggle_sidebar =
+                MenuItem::with_id(app, "menu-toggle-sidebar", "Toggle Sidebar", true, Some("CmdOrCtrl+B"))?;
+            let toggle_theme =
+                MenuItem::with_id(app, "menu-toggle-theme", "Toggle Light / Dark Theme", true, None::<&str>)?;
+            let lang_zh =
+                MenuItem::with_id(app, "menu-lang-zh", "中文 (简体)", true, None::<&str>)?;
+            let lang_en =
+                MenuItem::with_id(app, "menu-lang-en", "English", true, None::<&str>)?;
+            let lang_menu = Submenu::with_items(app, "Language / 语言", true, &[&lang_zh, &lang_en])?;
+
+            let view_menu = Submenu::with_items(
+                app,
+                "View",
+                true,
+                &[
+                    &open_settings,
+                    &PredefinedMenuItem::separator(app)?,
+                    &toggle_sidebar,
+                    &toggle_theme,
+                    &PredefinedMenuItem::separator(app)?,
+                    &lang_menu,
+                ],
+            )?;
+
+            let edit_menu = Submenu::with_items(
+                app,
+                "Edit",
+                true,
+                &[
+                    &PredefinedMenuItem::undo(app, None)?,
+                    &PredefinedMenuItem::redo(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::cut(app, None)?,
+                    &PredefinedMenuItem::copy(app, None)?,
+                    &PredefinedMenuItem::paste(app, None)?,
+                    &PredefinedMenuItem::select_all(app, None)?,
+                ],
+            )?;
+
+            let open_github = MenuItem::with_id(
+                app,
+                "menu-open-github",
+                "GitHub / Support & Community",
+                true,
+                None::<&str>,
+            )?;
+            let help_menu = Submenu::with_items(app, "Help", true, &[&open_github])?;
+
+            #[cfg(target_os = "macos")]
+            let app_menu = Submenu::with_items(
+                app,
+                "GitMerged",
+                true,
+                &[
+                    &PredefinedMenuItem::about(app, None, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::services(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::hide(app, None)?,
+                    &PredefinedMenuItem::hide_others(app, None)?,
+                    &PredefinedMenuItem::show_all(app, None)?,
+                    &PredefinedMenuItem::separator(app)?,
+                    &PredefinedMenuItem::quit(app, None)?,
+                ],
+            )?;
+
+            #[cfg(target_os = "macos")]
+            let menu = Menu::with_items(app, &[&app_menu, &edit_menu, &view_menu, &help_menu])?;
+
+            #[cfg(not(target_os = "macos"))]
+            let menu = Menu::with_items(app, &[&edit_menu, &view_menu, &help_menu])?;
+
+            app.set_menu(menu)?;
+            Ok(())
+        })
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "menu-open-settings" => {
+                let _ = app.emit("menu:open-settings", ());
+            }
+            "menu-toggle-sidebar" => {
+                let _ = app.emit("menu:toggle-sidebar", ());
+            }
+            "menu-toggle-theme" => {
+                let _ = app.emit("menu:toggle-theme", ());
+            }
+            "menu-lang-zh" => {
+                let _ = app.emit("menu:set-locale", "zh-CN");
+            }
+            "menu-lang-en" => {
+                let _ = app.emit("menu:set-locale", "en");
+            }
+            "menu-open-github" => {
+                open_external_url("https://github.com/destinym/gitmerged");
+            }
+            _ => {}
+        })
         .invoke_handler(tauri::generate_handler![
             get_logs_cmd,
             clear_logs_cmd,
@@ -457,6 +809,20 @@ pub fn run() {
             interactive_rebase_cmd,
             load_conflict_file,
             save_resolved_file,
+            revert_working_hunk_cmd,
+            file_history_cmd,
+            file_blame_cmd,
+            reflog_list_cmd,
+            worktree_list_cmd,
+            generate_ai_commit_cmd,
+            ai_resolve_conflict_cmd,
+            ai_review_changes_cmd,
+            ai_generate_pr_cmd,
+            discover_skills_cmd,
+            detect_ai_clis_cmd,
+            test_ai_connection_cmd,
+            open_create_pr_cmd,
+            run_skill_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GitMerged");

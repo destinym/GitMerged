@@ -35,6 +35,14 @@ export interface InlineSpan {
   kind: "added" | "deleted";
 }
 
+export interface DiffChange {
+  leftStart: number;
+  leftEnd: number;
+  rightStart: number;
+  rightEnd: number;
+  kind: "added" | "deleted" | "modified";
+}
+
 export interface TwoWayDiffData {
   filePath: string;
   leftLabel: string;
@@ -45,6 +53,68 @@ export interface TwoWayDiffData {
   rightRanges: DiffRange[];
   leftInline: InlineSpan[];
   rightInline: InlineSpan[];
+  changes: DiffChange[];
+  isBinary?: boolean;
+  isImage?: boolean;
+  leftImageDataUrl?: string | null;
+  rightImageDataUrl?: string | null;
+}
+
+export interface BlameLine {
+  line: number;
+  hash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  summary: string;
+}
+
+export interface ReflogEntry {
+  hash: string;
+  shortHash: string;
+  selector: string;
+  subject: string;
+  date: string;
+}
+
+export interface WorktreeEntry {
+  path: string;
+  branch: string;
+  head: string;
+  isMain: boolean;
+  isCurrent: boolean;
+}
+
+export type AiProvider = "openai" | "anthropic" | "cli";
+
+export interface AiCommitConfig {
+  provider: AiProvider;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  cliCommand: string;
+  language: "zh" | "en";
+  customPrompt: string;
+  /** Local CLI timeout in seconds (10-1800, default 600). */
+  cliTimeoutSecs?: number;
+}
+
+export interface CommitTemplate {
+  id: string;
+  name: string;
+  content: string;
+}
+
+export interface SkillEntry {
+  name: string;
+  description: string;
+  path: string;
+  source: string;
+}
+
+export interface AiConflictResolution {
+  resolvedCode: string;
+  explanation: string;
 }
 
 export interface ConflictFileEntry {

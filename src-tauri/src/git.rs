@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Instant;
 
-use crate::diff3::{compute_two_way_diff, TwoWayDiffData};
+use crate::diff3::{compute_binary_diff, compute_two_way_diff, TwoWayDiffData};
 use crate::logger;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +122,97 @@ pub struct MergeResult {
     pub status: String,
     pub message: String,
     pub repo: RepoInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlameLine {
+    pub line: usize, // 1-based
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub date: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflogEntry {
+    pub hash: String,
+    pub short_hash: String,
+    pub selector: String,
+    pub subject: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeEntry {
+    pub path: String,
+    pub branch: String,
+    pub head: String,
+    pub is_main: bool,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiCommitConfig {
+    pub provider: String, // "openai" | "anthropic" | "cli"
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub cli_command: String,
+    pub language: String, // "zh" | "en"
+    pub custom_prompt: String,
+    #[serde(default)]
+    pub cli_timeout_secs: Option<u64>,
+}
+
+pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 600;
+const MIN_CLI_TIMEOUT_SECS: u64 = 10;
+const MAX_CLI_TIMEOUT_SECS: u64 = 1800;
+
+impl AiCommitConfig {
+    pub fn cli_timeout_secs(&self) -> u64 {
+        self.cli_timeout_secs
+            .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
+            .clamp(MIN_CLI_TIMEOUT_SECS, MAX_CLI_TIMEOUT_SECS)
+    }
+}
+
+/// Streaming progress for AI generation, forwarded to the frontend via a Tauri channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProgress {
+    pub elapsed_secs: u64,
+    pub output_bytes: usize,
+    pub chunk: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillEntry {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConflictResolution {
+    pub resolved_code: String,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedCli {
+    pub id: String,
+    pub label: String,
+    pub command: String,
+    pub available: bool,
 }
 
 fn git_command(repo_path: &str) -> Command {
@@ -286,6 +377,105 @@ fn run_git_optional(repo_path: &str, args: &[&str]) -> String {
 
 fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n")
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn image_mime_for_path(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        _ => None,
+    }
+}
+
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() > 1_500_000 {
+        return true;
+    }
+    let check_len = bytes.len().min(8192);
+    bytes[..check_len].contains(&0)
+}
+
+fn read_git_blob_bytes(repo_path: &str, spec: &str) -> Option<Vec<u8>> {
+    let out = git_command(repo_path)
+        .args(["show", spec])
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+fn build_two_way_diff_from_bytes(
+    file_path: String,
+    left_label: String,
+    right_label: String,
+    left_bytes: Option<Vec<u8>>,
+    right_bytes: Option<Vec<u8>>,
+) -> TwoWayDiffData {
+    if let Some(mime) = image_mime_for_path(&file_path) {
+        let to_url = |opt: Option<Vec<u8>>| -> Option<String> {
+            opt.filter(|b| !b.is_empty() && b.len() <= 5_000_000)
+                .map(|b| format!("data:{mime};base64,{}", base64_encode(&b)))
+        };
+        return compute_binary_diff(
+            file_path,
+            left_label,
+            right_label,
+            true,
+            to_url(left_bytes),
+            to_url(right_bytes),
+        );
+    }
+
+    let left_bin = left_bytes.as_deref().map(is_binary_bytes).unwrap_or(false);
+    let right_bin = right_bytes.as_deref().map(is_binary_bytes).unwrap_or(false);
+    if left_bin || right_bin {
+        return compute_binary_diff(file_path, left_label, right_label, false, None, None);
+    }
+
+    let left_content = left_bytes
+        .map(|b| normalize_newlines(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
+    let right_content = right_bytes
+        .map(|b| normalize_newlines(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
+
+    compute_two_way_diff(file_path, left_label, right_label, left_content, right_content)
 }
 
 pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
@@ -500,24 +690,69 @@ pub fn list_working_changes(repo_path: &str) -> Result<Vec<WorkingChangeEntry>, 
 }
 
 pub fn get_working_file_diff(repo_path: &str, file_path: &str) -> Result<TwoWayDiffData, String> {
-    let left_content = normalize_newlines(&run_git_optional(
-        repo_path,
-        &["show", &format!("HEAD:{file_path}")],
-    ));
-
+    let left_bytes = read_git_blob_bytes(repo_path, &format!("HEAD:{file_path}"));
     let full_path = Path::new(repo_path).join(file_path);
-    let right_content = match fs::read_to_string(&full_path) {
-        Ok(content) => normalize_newlines(&content),
-        Err(_) => String::new(),
-    };
+    let right_bytes = fs::read(&full_path).ok();
 
-    Ok(compute_two_way_diff(
+    Ok(build_two_way_diff_from_bytes(
         file_path.to_string(),
         "HEAD".to_string(),
         "Working Tree".to_string(),
-        left_content,
-        right_content,
+        left_bytes,
+        right_bytes,
     ))
+}
+
+pub fn revert_working_hunk(
+    repo_path: &str,
+    file_path: &str,
+    left_start: usize,
+    left_end: usize,
+    right_start: usize,
+    right_end: usize,
+) -> Result<TwoWayDiffData, String> {
+    let left_raw = normalize_newlines(&run_git_optional(
+        repo_path,
+        &["show", &format!("HEAD:{file_path}")],
+    ));
+    let full_path = Path::new(repo_path).join(file_path);
+    let right_raw = fs::read_to_string(&full_path)
+        .map(|s| normalize_newlines(&s))
+        .unwrap_or_default();
+
+    let had_trailing_nl = right_raw.ends_with('\n') || left_raw.ends_with('\n');
+    let left_lines: Vec<&str> = if left_raw.is_empty() {
+        Vec::new()
+    } else {
+        left_raw.split('\n').collect()
+    };
+    let right_lines: Vec<&str> = if right_raw.is_empty() {
+        Vec::new()
+    } else {
+        right_raw.split('\n').collect()
+    };
+
+    let l_start = left_start.min(left_lines.len());
+    let l_end = left_end.min(left_lines.len()).max(l_start);
+    let r_start = right_start.min(right_lines.len());
+    let r_end = right_end.min(right_lines.len()).max(r_start);
+
+    let mut next_lines: Vec<&str> = Vec::with_capacity(right_lines.len() + (l_end - l_start));
+    next_lines.extend_from_slice(&right_lines[..r_start]);
+    next_lines.extend_from_slice(&left_lines[l_start..l_end]);
+    next_lines.extend_from_slice(&right_lines[r_end..]);
+
+    let mut out = next_lines.join("\n");
+    if had_trailing_nl && !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    if let Some(parent) = full_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create parent dir: {e}"))?;
+    }
+    fs::write(&full_path, out).map_err(|e| format!("Failed to write reverted hunk: {e}"))?;
+
+    get_working_file_diff(repo_path, file_path)
 }
 
 pub fn commit_changes(
@@ -639,15 +874,24 @@ pub fn get_last_commit_message(repo_path: &str) -> Result<String, String> {
     Ok(out.trim().to_string())
 }
 
-pub fn push_current_branch(repo_path: &str) -> Result<CommitResult, String> {
+pub fn push_current_branch(repo_path: &str, force_with_lease: bool) -> Result<CommitResult, String> {
     let branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".to_string());
 
-    let push_res = run_git(repo_path, &["push"]);
+    let push_args: &[&str] = if force_with_lease {
+        &["push", "--force-with-lease"]
+    } else {
+        &["push"]
+    };
+    let push_res = run_git(repo_path, push_args);
     if let Err(err) = push_res {
         if err.contains("has no upstream branch") || err.contains("set-upstream") {
-            run_git(repo_path, &["push", "-u", "origin", &branch])?;
+            if force_with_lease {
+                run_git(repo_path, &["push", "-u", "--force-with-lease", "origin", &branch])?;
+            } else {
+                run_git(repo_path, &["push", "-u", "origin", &branch])?;
+            }
         } else {
             return Err(err);
         }
@@ -655,7 +899,11 @@ pub fn push_current_branch(repo_path: &str) -> Result<CommitResult, String> {
 
     let repo = inspect_repo(repo_path)?;
     Ok(CommitResult {
-        message: format!("Pushed '{branch}' to remote"),
+        message: if force_with_lease {
+            format!("Force-pushed '{branch}' (--force-with-lease)")
+        } else {
+            format!("Pushed '{branch}' to remote")
+        },
         repo,
     })
 }
@@ -872,23 +1120,17 @@ pub fn get_commits_file_diff(
     old_path: Option<&str>,
 ) -> Result<TwoWayDiffData, String> {
     let left_path = old_path.unwrap_or(file_path);
-    let left_content = normalize_newlines(&run_git_optional(
-        repo_path,
-        &["show", &format!("{base_hash}:{left_path}")],
-    ));
-    let right_content = normalize_newlines(&run_git_optional(
-        repo_path,
-        &["show", &format!("{target_hash}:{file_path}")],
-    ));
+    let left_bytes = read_git_blob_bytes(repo_path, &format!("{base_hash}:{left_path}"));
+    let right_bytes = read_git_blob_bytes(repo_path, &format!("{target_hash}:{file_path}"));
     let s1 = &base_hash[..base_hash.len().min(7)];
     let s2 = &target_hash[..target_hash.len().min(7)];
 
-    Ok(compute_two_way_diff(
+    Ok(build_two_way_diff_from_bytes(
         file_path.to_string(),
         s1.to_string(),
         s2.to_string(),
-        left_content,
-        right_content,
+        left_bytes,
+        right_bytes,
     ))
 }
 
@@ -902,19 +1144,13 @@ pub fn get_commit_file_diff(
     let parent_ref = format!("{commit_hash}~1");
     let has_parent = run_git(repo_path, &["rev-parse", "--verify", "--quiet", &parent_ref]).is_ok();
 
-    let left_content = if has_parent {
-        normalize_newlines(&run_git_optional(
-            repo_path,
-            &["show", &format!("{parent_ref}:{left_path}")],
-        ))
+    let left_bytes = if has_parent {
+        read_git_blob_bytes(repo_path, &format!("{parent_ref}:{left_path}"))
     } else {
-        String::new()
+        None
     };
 
-    let right_content = normalize_newlines(&run_git_optional(
-        repo_path,
-        &["show", &format!("{commit_hash}:{file_path}")],
-    ));
+    let right_bytes = read_git_blob_bytes(repo_path, &format!("{commit_hash}:{file_path}"));
 
     let short = &commit_hash[..commit_hash.len().min(7)];
     let left_label = if has_parent {
@@ -924,12 +1160,12 @@ pub fn get_commit_file_diff(
     };
     let right_label = format!("{short} (Commit)");
 
-    Ok(compute_two_way_diff(
+    Ok(build_two_way_diff_from_bytes(
         file_path.to_string(),
         left_label,
         right_label,
-        left_content,
-        right_content,
+        left_bytes,
+        right_bytes,
     ))
 }
 
@@ -973,22 +1209,1321 @@ pub fn get_branch_file_diff(
         .unwrap_or_else(|_| "HEAD".to_string());
 
     let left_path = old_path.unwrap_or(file_path);
-    let left_content = normalize_newlines(&run_git_optional(
-        repo_path,
-        &["show", &format!("HEAD:{left_path}")],
-    ));
-    let right_content = normalize_newlines(&run_git_optional(
-        repo_path,
-        &["show", &format!("{target_branch}:{file_path}")],
-    ));
+    let left_bytes = read_git_blob_bytes(repo_path, &format!("HEAD:{left_path}"));
+    let right_bytes = read_git_blob_bytes(repo_path, &format!("{target_branch}:{file_path}"));
 
-    Ok(compute_two_way_diff(
+    Ok(build_two_way_diff_from_bytes(
         file_path.to_string(),
         format!("{current_branch} (Current)"),
         target_branch.to_string(),
-        left_content,
-        right_content,
+        left_bytes,
+        right_bytes,
     ))
+}
+
+pub fn get_file_history(
+    repo_path: &str,
+    file_path: &str,
+    limit: usize,
+) -> Result<Vec<CommitEntry>, String> {
+    let limit_str = limit.clamp(1, 300).to_string();
+    let format = "--format=%H%x1f%h%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr";
+    let out = run_git(
+        repo_path,
+        &["log", "--follow", "-n", &limit_str, format, "--", file_path],
+    )?;
+    Ok(parse_commit_lines(&out))
+}
+
+pub fn get_file_blame(
+    repo_path: &str,
+    file_path: &str,
+    rev: Option<&str>,
+) -> Result<Vec<BlameLine>, String> {
+    let mut args = vec!["blame", "--line-porcelain"];
+    if let Some(r) = rev.filter(|s| !s.trim().is_empty()) {
+        args.push(r);
+    }
+    args.push("--");
+    args.push(file_path);
+
+    let out = run_git(repo_path, &args)?;
+    let mut lines = Vec::new();
+    let mut cur_hash = String::new();
+    let mut cur_line = 0usize;
+    let mut cur_author = String::new();
+    let mut cur_time: i64 = 0;
+    let mut cur_summary = String::new();
+
+    for raw in out.lines() {
+        if raw.starts_with('\t') {
+            if cur_line > 0 {
+                let short_hash = if cur_hash.starts_with("0000000") {
+                    "Uncommitted".to_string()
+                } else {
+                    cur_hash[..cur_hash.len().min(7)].to_string()
+                };
+                let date = format_unix_date(cur_time);
+                lines.push(BlameLine {
+                    line: cur_line,
+                    hash: cur_hash.clone(),
+                    short_hash,
+                    author: cur_author.clone(),
+                    date,
+                    summary: cur_summary.clone(),
+                });
+            }
+            continue;
+        }
+        if let Some(val) = raw.strip_prefix("author ") {
+            cur_author = val.to_string();
+        } else if let Some(val) = raw.strip_prefix("author-time ") {
+            cur_time = val.trim().parse::<i64>().unwrap_or(0);
+        } else if let Some(val) = raw.strip_prefix("summary ") {
+            cur_summary = val.to_string();
+        } else {
+            let parts: Vec<&str> = raw.split_whitespace().collect();
+            if parts.len() >= 3
+                && parts[0].len() == 40
+                && parts[0].chars().all(|c| c.is_ascii_hexdigit())
+            {
+                cur_hash = parts[0].to_string();
+                cur_line = parts[2].parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    Ok(lines)
+}
+
+fn format_unix_date(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(ts);
+    let diff = (now - ts).max(0);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else if diff < 86400 * 30 {
+        format!("{}d ago", diff / 86400)
+    } else if diff < 86400 * 365 {
+        format!("{}mo ago", diff / (86400 * 30))
+    } else {
+        format!("{}y ago", diff / (86400 * 365))
+    }
+}
+
+pub fn list_reflog(repo_path: &str, limit: usize) -> Result<Vec<ReflogEntry>, String> {
+    let limit_str = limit.clamp(1, 200).to_string();
+    let out = run_git(
+        repo_path,
+        &["reflog", "-n", &limit_str, "--format=%H%x1f%h%x1f%gd%x1f%gs%x1f%cr"],
+    )?;
+    let mut entries = Vec::new();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        entries.push(ReflogEntry {
+            hash: parts[0].to_string(),
+            short_hash: parts[1].to_string(),
+            selector: parts[2].to_string(),
+            subject: parts[3].to_string(),
+            date: parts[4].to_string(),
+        });
+    }
+    Ok(entries)
+}
+
+pub fn list_worktrees(repo_path: &str) -> Result<Vec<WorktreeEntry>, String> {
+    let current_root = run_git(repo_path, &["rev-parse", "--show-toplevel"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| repo_path.to_string());
+    let out = run_git(repo_path, &["worktree", "list", "--porcelain"])?;
+    let mut entries = Vec::new();
+    let mut cur_path = String::new();
+    let mut cur_head = String::new();
+    let mut cur_branch = String::new();
+
+    let flush = |entries: &mut Vec<WorktreeEntry>,
+                 path: &mut String,
+                 head: &mut String,
+                 branch: &mut String| {
+        if path.is_empty() {
+            return;
+        }
+        let is_main = entries.is_empty();
+        let is_current = path.as_str() == current_root.as_str();
+        let short_head = head[..head.len().min(7)].to_string();
+        let b = if branch.is_empty() {
+            format!("detached@{short_head}")
+        } else {
+            branch.clone()
+        };
+        entries.push(WorktreeEntry {
+            path: std::mem::take(path),
+            branch: b,
+            head: short_head,
+            is_main,
+            is_current,
+        });
+        head.clear();
+        branch.clear();
+    };
+
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(&mut entries, &mut cur_path, &mut cur_head, &mut cur_branch);
+        } else if let Some(p) = trimmed.strip_prefix("worktree ") {
+            flush(&mut entries, &mut cur_path, &mut cur_head, &mut cur_branch);
+            cur_path = p.trim().to_string();
+        } else if let Some(h) = trimmed.strip_prefix("HEAD ") {
+            cur_head = h.trim().to_string();
+        } else if let Some(b) = trimmed.strip_prefix("branch ") {
+            cur_branch = b.trim().strip_prefix("refs/heads/").unwrap_or(b.trim()).to_string();
+        }
+    }
+    flush(&mut entries, &mut cur_path, &mut cur_head, &mut cur_branch);
+
+    Ok(entries)
+}
+
+fn collect_diff_for_ai(repo_path: &str, files: &[String]) -> Result<String, String> {
+    const MAX_CHARS: usize = 8_000;
+    let mut sections = Vec::new();
+
+    // 1. Stat summary
+    let mut stat_args: Vec<&str> = vec!["diff", "HEAD", "--stat"];
+    if !files.is_empty() {
+        stat_args.push("--");
+        for f in files {
+            stat_args.push(f.as_str());
+        }
+    }
+    let stat_out = run_git_optional(repo_path, &stat_args);
+    if !stat_out.trim().is_empty() {
+        sections.push(format!("=== Diff Stat ===\n{}", stat_out.trim()));
+    }
+
+    // 2. Patch diff against HEAD (tracked files)
+    let mut diff_args: Vec<&str> = vec!["diff", "HEAD", "--unified=2"];
+    if !files.is_empty() {
+        diff_args.push("--");
+        for f in files {
+            diff_args.push(f.as_str());
+        }
+    }
+    let diff_out = run_git_optional(repo_path, &diff_args);
+    if !diff_out.trim().is_empty() {
+        sections.push(format!("=== Patch ===\n{}", diff_out.trim()));
+    }
+
+    // 3. Untracked files among selected files (or all untracked if none specified)
+    let untracked_raw = run_git_optional(
+        repo_path,
+        &["ls-files", "--others", "--exclude-standard"],
+    );
+    let selected_set: HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
+    let mut untracked_parts = Vec::new();
+    for path in untracked_raw.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        if !selected_set.is_empty() && !selected_set.contains(path) {
+            continue;
+        }
+        let full = Path::new(repo_path).join(path);
+        let preview = match fs::read(&full) {
+            Ok(bytes) if !is_binary_bytes(&bytes) => {
+                let text = normalize_newlines(&String::from_utf8_lossy(&bytes));
+                let snippet: String = text.chars().take(1500).collect();
+                format!("--- /dev/null\n+++ b/{path}\n{snippet}")
+            }
+            _ => format!("New binary file: {path}"),
+        };
+        untracked_parts.push(preview);
+        if untracked_parts.len() >= 10 {
+            break;
+        }
+    }
+    if !untracked_parts.is_empty() {
+        sections.push(format!("=== New Untracked Files ===\n{}", untracked_parts.join("\n\n")));
+    }
+
+    let combined = sections.join("\n\n");
+    if combined.trim().is_empty() {
+        return Err("No diff content found for selected files.".to_string());
+    }
+
+    if combined.chars().count() > MAX_CHARS {
+        let mut truncated: String = combined.chars().take(MAX_CHARS).collect();
+        truncated.push_str("\n\n...[diff truncated for token limit]");
+        Ok(truncated)
+    } else {
+        Ok(combined)
+    }
+}
+
+fn clean_ai_commit_output(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = match rest.find('\n') {
+            Some(idx) => &rest[idx + 1..],
+            None => rest,
+        };
+        let without_end = after_lang.trim_end().strip_suffix("```").unwrap_or(after_lang);
+        return without_end.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn load_skill_instructions(skill_paths: &[String]) -> String {
+    let mut parts = Vec::new();
+    for p in skill_paths {
+        if let Ok(raw) = fs::read_to_string(p) {
+            let trimmed: String = raw.chars().take(4000).collect();
+            parts.push(format!("### Skill ({p})\n{trimmed}"));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nFollow these user-enabled Agent Skills instructions when applicable:\n{}\n",
+            parts.join("\n\n")
+        )
+    }
+}
+
+fn invoke_ai_model(
+    config: &AiCommitConfig,
+    cwd: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    match config.provider.as_str() {
+        "cli" => call_ai_cli_in_dir(
+            &config.cli_command,
+            cwd.unwrap_or(""),
+            &format!("{system_prompt}\n\n{user_prompt}"),
+            config.cli_timeout_secs(),
+            progress,
+        ),
+        "anthropic" => call_anthropic_api(config, system_prompt, user_prompt),
+        _ => call_openai_compatible_api(config, system_prompt, user_prompt),
+    }
+}
+
+pub fn test_ai_connection(config: &AiCommitConfig) -> Result<String, String> {
+    let started = Instant::now();
+    let reply = invoke_ai_model(
+        config,
+        None,
+        "You are a connectivity test. Reply briefly with OK.",
+        "Ping. Reply OK.",
+        None,
+    )?;
+    let elapsed_ms = started.elapsed().as_millis();
+    let snippet: String = clean_ai_commit_output(&reply).chars().take(120).collect();
+    Ok(format!("({elapsed_ms}ms) {snippet}"))
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+fn remote_to_web_base(remote: &str) -> Option<String> {
+    let trimmed = remote.trim().trim_end_matches(".git").trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        // Strip optional credentials (https://user:pass@host/...)
+        if let Some(scheme_end) = trimmed.find("://") {
+            let scheme = &trimmed[..scheme_end + 3];
+            let rest = &trimmed[scheme_end + 3..];
+            let cleaned = match rest.find('@') {
+                Some(at) if rest[..at].find('/').is_none() => &rest[at + 1..],
+                _ => rest,
+            };
+            return Some(format!("{scheme}{cleaned}"));
+        }
+        return Some(trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let host_path = match rest.find('@') {
+            Some(at) => &rest[at + 1..],
+            None => rest,
+        };
+        // Remove optional :port after host
+        let normalized = if let Some(slash) = host_path.find('/') {
+            let host_part = &host_path[..slash];
+            let path_part = &host_path[slash..];
+            let host_only = host_part.split(':').next().unwrap_or(host_part);
+            format!("{host_only}{path_part}")
+        } else {
+            host_path.to_string()
+        };
+        return Some(format!("https://{normalized}"));
+    }
+    // SCP-like SSH: git@github.com:owner/repo
+    if let Some(colon) = trimmed.find(':') {
+        let left = &trimmed[..colon];
+        let path = &trimmed[colon + 1..];
+        let host = match left.find('@') {
+            Some(at) => &left[at + 1..],
+            None => left,
+        };
+        if !host.is_empty() && !path.is_empty() {
+            return Some(format!("https://{host}/{}", path.trim_start_matches('/')));
+        }
+    }
+    None
+}
+
+pub fn build_create_pr_url(
+    repo_path: &str,
+    target_branch: &str,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> Result<String, String> {
+    let remote = run_git(repo_path, &["remote", "get-url", "origin"])
+        .map_err(|_| "No 'origin' remote configured for this repository.".to_string())?;
+    let base = remote_to_web_base(&remote)
+        .ok_or_else(|| format!("Unsupported remote URL format: {}", remote.trim()))?;
+
+    let current = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+    let target = target_branch
+        .trim()
+        .strip_prefix("origin/")
+        .unwrap_or(target_branch.trim());
+
+    let title_str = title.map(|s| s.trim()).unwrap_or("");
+    // Keep URL under browser length limits (~4KB)
+    let body_str: String = body.unwrap_or("").trim().chars().take(2500).collect();
+
+    let lower = base.to_lowercase();
+    let url = if lower.contains("github.com") {
+        let mut u = format!(
+            "{base}/compare/{}...{}?expand=1",
+            percent_encode(target),
+            percent_encode(&current)
+        );
+        if !title_str.is_empty() {
+            u.push_str(&format!("&title={}", percent_encode(title_str)));
+        }
+        if !body_str.is_empty() {
+            u.push_str(&format!("&body={}", percent_encode(&body_str)));
+        }
+        u
+    } else if lower.contains("gitee.com") {
+        format!(
+            "{base}/pull/new?base={}&head={}",
+            percent_encode(target),
+            percent_encode(&current)
+        )
+    } else {
+        // GitLab & self-hosted GitLab default
+        let mut u = format!(
+            "{base}/-/merge_requests/new?merge_request[source_branch]={}&merge_request[target_branch]={}",
+            percent_encode(&current),
+            percent_encode(target)
+        );
+        if !title_str.is_empty() {
+            u.push_str(&format!("&merge_request[title]={}", percent_encode(title_str)));
+        }
+        if !body_str.is_empty() {
+            u.push_str(&format!(
+                "&merge_request[description]={}",
+                percent_encode(&body_str)
+            ));
+        }
+        u
+    };
+
+    Ok(url)
+}
+
+pub fn generate_ai_commit_message(
+    repo_path: &str,
+    files: &[String],
+    template: Option<&str>,
+    skill_paths: &[String],
+    config: &AiCommitConfig,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    let diff_text = collect_diff_for_ai(repo_path, files)?;
+
+    let lang_rule = if config.language == "en" {
+        "Write the commit message in concise English."
+    } else {
+        "请使用简洁、专业的中文撰写提交信息（保留 Conventional Commits 英文前缀如 feat:/fix:/refactor:）。"
+    };
+
+    let template_rule = match template.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(tpl) => format!(
+            "\nYou MUST strictly follow this commit template structure:\n---\n{tpl}\n---\n"
+        ),
+        None => "\nUse Conventional Commits format (e.g. `feat: ...`, `fix: ...`). Keep the subject line <= 72 chars. Add brief bullet points in body only if changes are multi-part.\n".to_string(),
+    };
+
+    let custom_rule = if config.custom_prompt.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\nAdditional user instructions:\n{}\n", config.custom_prompt.trim())
+    };
+
+    let skill_rule = if config.provider == "cli" {
+        String::new()
+    } else {
+        load_skill_instructions(skill_paths)
+    };
+
+    let system_prompt = format!(
+        "You are an expert software engineer writing git commit messages. \
+         Output ONLY the final commit message text, with no markdown code fences, no explanations, and no preamble. \
+         Do NOT call any tools, do NOT run shell commands, and do NOT ask follow-up questions. \
+         {lang_rule}{template_rule}{custom_rule}{skill_rule}"
+    );
+    let user_prompt = format!(
+        "Generate a git commit message for the following code changes:\n\n{diff_text}"
+    );
+
+    let raw_reply = invoke_ai_model(config, Some(repo_path), &system_prompt, &user_prompt, progress)?;
+
+    let cleaned = clean_ai_commit_output(&raw_reply);
+    if cleaned.is_empty() {
+        return Err("AI returned an empty commit message.".to_string());
+    }
+    Ok(cleaned)
+}
+
+pub fn ai_resolve_conflict(
+    file_path: &str,
+    base_text: &str,
+    ours_text: &str,
+    theirs_text: &str,
+    config: &AiCommitConfig,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<AiConflictResolution, String> {
+    let lang_rule = if config.language == "en" {
+        "Write the explanation in concise English (1-2 sentences)."
+    } else {
+        "请用简洁中文写 1-2 句话解释合并理由。"
+    };
+
+    let system_prompt = format!(
+        "You are an expert software engineer resolving a 3-way Git merge conflict in `{file_path}`. \
+         Return a valid JSON object ONLY (no markdown fences) with exactly two string fields: \
+         `resolvedCode` (the exact merged code lines to replace the conflict hunk, preserving indentation) \
+         and `explanation` (brief rationale). {lang_rule}"
+    );
+    let user_prompt = format!(
+        "=== BASE (Common Ancestor) ===\n{base_text}\n\n=== OURS (Local) ===\n{ours_text}\n\n=== THEIRS (Remote) ===\n{theirs_text}"
+    );
+
+    let raw = invoke_ai_model(config, None, &system_prompt, &user_prompt, progress)?;
+    let cleaned = clean_ai_commit_output(&raw);
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+        if let Some(code) = val.get("resolvedCode").and_then(|v| v.as_str()) {
+            let explanation = val
+                .get("explanation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            return Ok(AiConflictResolution {
+                resolved_code: normalize_newlines(code),
+                explanation,
+            });
+        }
+    }
+
+    // Fallback: if model returned raw code without JSON wrapper, still usable
+    Ok(AiConflictResolution {
+        resolved_code: normalize_newlines(&cleaned),
+        explanation: String::new(),
+    })
+}
+
+pub fn ai_review_changes(
+    repo_path: &str,
+    files: &[String],
+    skill_paths: &[String],
+    config: &AiCommitConfig,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    let diff_text = collect_diff_for_ai(repo_path, files)?;
+    let lang_rule = if config.language == "en" {
+        "Respond in clear, structured English Markdown."
+    } else {
+        "请使用清晰、结构化的中文 Markdown 输出审查结果。"
+    };
+    let skill_rule = if config.provider == "cli" {
+        String::new()
+    } else {
+        load_skill_instructions(skill_paths)
+    };
+
+    let system_prompt = format!(
+        "You are a senior code reviewer performing a pre-commit review. Focus on real issues: \
+         1) Potential bugs, edge cases, race conditions, unhandled errors; \
+         2) Leftover debug logs/comments or unintended changes; \
+         3) Security / hardcoded secrets / credentials. \
+         Group findings by severity (High / Medium / Suggestion) with file names and concise actionable fixes. \
+         If everything looks clean, clearly say so. {lang_rule}{skill_rule}"
+    );
+    let user_prompt = format!("Review the following pre-commit diff:\n\n{diff_text}");
+
+    let raw = invoke_ai_model(config, Some(repo_path), &system_prompt, &user_prompt, progress)?;
+    Ok(raw.trim().to_string())
+}
+
+pub fn ai_generate_pr(
+    repo_path: &str,
+    target_branch: &str,
+    pr_template_override: Option<&str>,
+    skill_paths: &[String],
+    config: &AiCommitConfig,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+
+    let range = format!("{target_branch}..HEAD");
+    let commits_out = run_git_optional(
+        repo_path,
+        &["log", "--no-merges", "-n", "60", "--format=- %h %s (%an)", &range],
+    );
+    let stat_out = run_git_optional(repo_path, &["diff", "--stat", &format!("{target_branch}...HEAD")]);
+    let patch_raw = run_git_optional(repo_path, &["diff", "--unified=1", &format!("{target_branch}...HEAD")]);
+    let patch: String = patch_raw.chars().take(12_000).collect();
+
+    // Priority: 1) user-configured PR template (file path or inline markdown), 2) repo template
+    let user_tpl = pr_template_override
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let p = Path::new(raw);
+            if !raw.contains('\n') {
+                if p.is_file() {
+                    if let Ok(content) = fs::read_to_string(p) {
+                        return content;
+                    }
+                }
+                let rel = Path::new(repo_path).join(raw);
+                if rel.is_file() {
+                    if let Ok(content) = fs::read_to_string(&rel) {
+                        return content;
+                    }
+                }
+            }
+            raw.to_string()
+        });
+
+    let pr_template = user_tpl.or_else(|| {
+        [
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/pull_request_template.md",
+            "docs/PULL_REQUEST_TEMPLATE.md",
+        ]
+        .iter()
+        .find_map(|rel| fs::read_to_string(Path::new(repo_path).join(rel)).ok())
+    });
+
+    let lang_rule = if config.language == "en" {
+        "Write the Pull Request title and description in concise English Markdown."
+    } else {
+        "请使用简洁、结构化的中文 Markdown 撰写 PR 标题与正文。"
+    };
+    let tpl_rule = match pr_template {
+        Some(tpl) => format!("\nFollow this repository's PR template:\n---\n{tpl}\n---\n"),
+        None => "\nInclude: `# PR 标题`, `## 变更背景与摘要`, `## 主要改动`, `## 测试验证`, `## 风险与注意事项`.\n".to_string(),
+    };
+    let skill_rule = if config.provider == "cli" {
+        String::new()
+    } else {
+        load_skill_instructions(skill_paths)
+    };
+
+    let system_prompt = format!(
+        "You are an expert engineer authoring a Pull Request description from `{current_branch}` into `{target_branch}`. {lang_rule}{tpl_rule}{skill_rule}"
+    );
+    let user_prompt = format!(
+        "=== Commits ({current_branch} vs {target_branch}) ===\n{commits_out}\n\n=== Diff Stat ===\n{stat_out}\n\n=== Diff Patch (truncated) ===\n{patch}"
+    );
+
+    let raw = invoke_ai_model(config, Some(repo_path), &system_prompt, &user_prompt, progress)?;
+    Ok(raw.trim().to_string())
+}
+
+fn parse_skill_frontmatter(content: &str, fallback_name: &str) -> (String, String) {
+    let mut name = fallback_name.to_string();
+    let mut description = String::new();
+    let trimmed = content.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = rest.find("\n---") {
+            let yaml = &rest[..end_idx];
+            for line in yaml.lines() {
+                let l = line.trim();
+                if let Some(val) = l.strip_prefix("name:") {
+                    let v = val.trim().trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() {
+                        name = v.to_string();
+                    }
+                } else if let Some(val) = l.strip_prefix("description:") {
+                    let v = val.trim().trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() {
+                        description = v.to_string();
+                    }
+                }
+            }
+        }
+    }
+    (name, description)
+}
+
+pub fn discover_skills(repo_path: Option<&str>, extra_dirs: &[String]) -> Vec<SkillEntry> {
+    let mut roots: Vec<(std::path::PathBuf, String)> = Vec::new();
+
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let h = std::path::PathBuf::from(home);
+        roots.push((h.join(".gemini/config/skills"), "~/.gemini".to_string()));
+        roots.push((h.join(".claude/skills"), "~/.claude".to_string()));
+        roots.push((h.join(".config/opencode/skills"), "~/.config/opencode".to_string()));
+        roots.push((h.join(".opencode/skills"), "~/.opencode".to_string()));
+        roots.push((h.join(".agents/skills"), "~/.agents".to_string()));
+    }
+    if let Some(rp) = repo_path.filter(|s| !s.trim().is_empty()) {
+        let r = Path::new(rp);
+        roots.push((r.join(".claude/skills"), "repo/.claude".to_string()));
+        roots.push((r.join(".opencode/skills"), "repo/.opencode".to_string()));
+        roots.push((r.join(".agents/skills"), "repo/.agents".to_string()));
+    }
+    for dir in extra_dirs {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            roots.push((std::path::PathBuf::from(trimmed), "custom".to_string()));
+        }
+    }
+
+    let mut seen_paths = HashSet::new();
+    let mut entries = Vec::new();
+
+    for (root, source) in roots {
+        let Ok(read_dir) = fs::read_dir(&root) else {
+            continue;
+        };
+        for item in read_dir.flatten() {
+            let dir_path = item.path();
+            if !dir_path.is_dir() {
+                continue;
+            }
+            let skill_file = dir_path.join("SKILL.md");
+            if !skill_file.is_file() {
+                continue;
+            }
+            let canonical = skill_file.to_string_lossy().to_string();
+            if !seen_paths.insert(canonical.clone()) {
+                continue;
+            }
+            let fallback = dir_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("skill");
+            let content = fs::read_to_string(&skill_file).unwrap_or_default();
+            let (name, description) = parse_skill_frontmatter(&content, fallback);
+            entries.push(SkillEntry {
+                name,
+                description,
+                path: canonical,
+                source: source.clone(),
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries
+}
+
+#[cfg(not(target_os = "windows"))]
+fn user_shell_command(script: &str) -> Command {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            "/bin/zsh".to_string()
+        } else {
+            "/bin/sh".to_string()
+        }
+    });
+    // GUI apps launched from macOS Dock/Finder don't inherit ~/.zshrc env vars via plain `sh -lc`.
+    // Loading the user's rc file ensures PATH and API key env vars (ANTHROPIC_API_KEY, OPENAI_API_KEY, etc.) are available.
+    let wrapped = if shell.ends_with("zsh") {
+        format!("[ -f \"$HOME/.zshrc\" ] && source \"$HOME/.zshrc\" >/dev/null 2>&1; {script}")
+    } else if shell.ends_with("bash") {
+        format!("[ -f \"$HOME/.bashrc\" ] && source \"$HOME/.bashrc\" >/dev/null 2>&1; {script}")
+    } else {
+        script.to_string()
+    };
+    let mut cmd = Command::new(&shell);
+    cmd.args(["-lc", &wrapped]);
+    cmd
+}
+
+fn cli_binary_exists(bin: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    let status = Command::new("where")
+        .arg(bin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    #[cfg(not(target_os = "windows"))]
+    let status = user_shell_command(&format!("command -v {bin} >/dev/null 2>&1"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    status.map(|s| s.success()).unwrap_or(false)
+}
+
+pub fn detect_local_ai_clis() -> Vec<DetectedCli> {
+    let candidates = [
+        ("agy", "Antigravity CLI", "agy -p", "agy"),
+        ("claude", "Claude Code CLI", "claude -p", "claude"),
+        ("opencode", "OpenCode CLI", "opencode run --pure", "opencode"),
+        ("codex", "Codex CLI", "codex exec -", "codex"),
+        ("ollama", "Ollama CLI", "ollama run qwen2.5-coder:7b", "ollama"),
+    ];
+    candidates
+        .iter()
+        .map(|(id, label, command, bin)| DetectedCli {
+            id: (*id).to_string(),
+            label: (*label).to_string(),
+            command: (*command).to_string(),
+            available: cli_binary_exists(bin),
+        })
+        .collect()
+}
+
+pub fn run_skill(
+    repo_path: &str,
+    skill_path: &str,
+    instruction: &str,
+    selected_files: &[String],
+    config: &AiCommitConfig,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    let branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+    let status = run_git_optional(repo_path, &["status", "--short"]);
+    let recent = run_git_optional(repo_path, &["log", "-n", "5", "--oneline"]);
+
+    let files_note = if selected_files.is_empty() {
+        String::new()
+    } else {
+        format!("\nSelected files:\n{}\n", selected_files.join("\n"))
+    };
+
+    let git_context = format!(
+        "=== Git Context ===\nRepo Path: {repo_path}\nCurrent Branch: {branch}\n{files_note}\nRecent Commits:\n{recent}\nWorking Status:\n{status}\n\n=== User Instruction ===\n{instruction}"
+    );
+
+    let raw = if config.provider == "cli" {
+        // External Agent CLI has its own native skill loader & tool execution;
+        // pass the skill name/path + Git context cleanly without duplicating full SKILL.md content.
+        let skill_name = Path::new(skill_path)
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill");
+        let cli_prompt = format!(
+            "Use the Agent Skill `{skill_name}` (definition: {skill_path}) to complete the following request.\n\n{git_context}"
+        );
+        call_ai_cli_in_dir(
+            &config.cli_command,
+            repo_path,
+            &cli_prompt,
+            config.cli_timeout_secs(),
+            progress,
+        )?
+    } else {
+        let skill_doc = fs::read_to_string(skill_path)
+            .map_err(|e| format!("Failed to read SKILL.md ({skill_path}): {e}"))?;
+        let system_prompt = format!(
+            "You are executing a user-selected Agent Skill from GitMerged.\n\
+             Skill file path: {skill_path}\n\
+             Follow the skill instructions carefully.\n\n\
+             === SKILL.md ===\n{skill_doc}"
+        );
+        invoke_ai_model(config, Some(repo_path), &system_prompt, &git_context, progress)?
+    };
+    Ok(raw.trim().to_string())
+}
+
+fn call_openai_compatible_api(
+    config: &AiCommitConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String, String> {
+    let base = config.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("AI Base URL is not configured.".to_string());
+    }
+    if config.model.trim().is_empty() {
+        return Err("AI Model is not configured.".to_string());
+    }
+    let endpoint = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    };
+
+    let body = serde_json::json!({
+        "model": config.model.trim(),
+        "temperature": 0.2,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--max-time",
+        "45",
+        "-X",
+        "POST",
+        &endpoint,
+        "-H",
+        "Content-Type: application/json",
+    ]);
+    if !config.api_key.trim().is_empty() {
+        cmd.args(["-H", &format!("Authorization: Bearer {}", config.api_key.trim())]);
+    }
+    cmd.args(["--data-binary", "@-"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(body_str.as_bytes())
+            .map_err(|e| format!("Failed to write request body: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to read AI response: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("AI request failed: {stderr}"));
+    }
+
+    let resp_text = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value = serde_json::from_str(&resp_text)
+        .map_err(|e| format!("Invalid JSON from AI API: {e} — {}", truncate_for_log(&resp_text, 300)))?;
+    if let Some(err) = json.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| err.to_string());
+        return Err(format!("AI API error: {msg}"));
+    }
+
+    json.pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("Unexpected AI response: {}", truncate_for_log(&resp_text, 300)))
+}
+
+fn call_anthropic_api(
+    config: &AiCommitConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String, String> {
+    let base = config.base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() {
+        "https://api.anthropic.com"
+    } else {
+        base
+    };
+    if config.api_key.trim().is_empty() {
+        return Err("Anthropic API Key is required.".to_string());
+    }
+    if config.model.trim().is_empty() {
+        return Err("Anthropic Model is not configured.".to_string());
+    }
+    let endpoint = if base.ends_with("/v1/messages") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    };
+
+    let body = serde_json::json!({
+        "model": config.model.trim(),
+        "max_tokens": 512,
+        "system": system_prompt,
+        "messages": [
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "--max-time",
+        "45",
+        "-X",
+        "POST",
+        &endpoint,
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        &format!("x-api-key: {}", config.api_key.trim()),
+        "-H",
+        "anthropic-version: 2023-06-01",
+        "--data-binary",
+        "@-",
+    ]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(body_str.as_bytes())
+            .map_err(|e| format!("Failed to write request body: {e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to read Anthropic response: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("Anthropic request failed: {stderr}"));
+    }
+
+    let resp_text = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value = serde_json::from_str(&resp_text)
+        .map_err(|e| format!("Invalid JSON from Anthropic API: {e}"))?;
+    if let Some(err) = json.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| err.to_string());
+        return Err(format!("Anthropic API error: {msg}"));
+    }
+
+    json.pointer("/content/0/text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("Unexpected Anthropic response: {}", truncate_for_log(&resp_text, 300)))
+}
+
+fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(nc) = chars.next() {
+                    if ('@'..='~').contains(&nc) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn call_ai_cli_in_dir(
+    cli_command: &str,
+    cwd: &str,
+    full_prompt: &str,
+    timeout_secs: u64,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const PROGRESS_TICK_MS: u64 = 500;
+
+    let trimmed = cli_command.trim();
+    if trimmed.is_empty() {
+        return Err("Local AI CLI command is not configured (e.g. `claude -p`).".to_string());
+    }
+
+    let uses_placeholder = trimmed.contains("{prompt}");
+    logger::info(
+        "ai-cli",
+        format!(
+            "START cmd=\"{trimmed}\" cwd=\"{cwd}\" prompt_bytes={} placeholder={uses_placeholder} timeout={timeout_secs}s",
+            full_prompt.len()
+        ),
+    );
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let final_cmd = if uses_placeholder {
+            trimmed.replace("{prompt}", "%GITMERGED_PROMPT%")
+        } else {
+            trimmed.to_string()
+        };
+        let mut c = Command::new("cmd");
+        c.args(["/C", &final_cmd]);
+        c
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let final_cmd = if uses_placeholder {
+            trimmed.replace("{prompt}", "\"$GITMERGED_PROMPT\"")
+        } else {
+            trimmed.to_string()
+        };
+        user_shell_command(&final_cmd)
+    };
+
+    if !cwd.is_empty() {
+        cmd.current_dir(cwd);
+    }
+    if uses_placeholder {
+        cmd.env("GITMERGED_PROMPT", full_prompt);
+    }
+    // Encourage non-interactive plain text output without color codes
+    cmd.env("NO_COLOR", "1").env("TERM", "dumb");
+
+    cmd.stdin(if uses_placeholder { Stdio::null() } else { Stdio::piped() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start AI CLI `{trimmed}`: {e}"))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    // Stream stdout/stderr into shared buffers so progress events can observe
+    // output incrementally (and partial output survives a timeout kill).
+    // On timeout we do NOT join the reader threads: killed shells can leave
+    // orphaned grandchildren (e.g. `sleep`) holding the pipe open for a long
+    // time, which would block read_to_end. Snapshotting the buffers is safe
+    // because they are Arc<Mutex<_>>.
+    let stdout_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let stdout_handle = {
+        let buf = Arc::clone(&stdout_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            if let Some(ref mut p) = stdout_pipe {
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut b) = buf.lock() {
+                                b.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+    let stderr_handle = {
+        let buf = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            if let Some(ref mut p) = stderr_pipe {
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut b) = buf.lock() {
+                                b.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    if !uses_placeholder {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(full_prompt.as_bytes());
+            // Drop stdin immediately to signal EOF so the CLI does not wait for more input
+        }
+    }
+
+    let timeout = Duration::from_secs(timeout_secs);
+    let mut last_progress_bytes = 0usize;
+    let mut last_progress_tick = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    break None;
+                }
+                if let Some(cb) = progress.as_mut() {
+                    let now = Instant::now();
+                    if now.duration_since(last_progress_tick) >= Duration::from_millis(PROGRESS_TICK_MS) {
+                        let (cur_bytes, chunk_opt) = {
+                            let b = stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
+                            let len = b.len();
+                            if len > last_progress_bytes {
+                                let slice = &b[last_progress_bytes..len];
+                                // Advance only up to the last complete UTF-8 scalar boundary
+                                // so multi-byte characters (e.g. CJK) are not split across ticks.
+                                let valid_len = match std::str::from_utf8(slice) {
+                                    Ok(_) => slice.len(),
+                                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                                    Err(_) => slice.len(),
+                                };
+                                if valid_len > 0 {
+                                    let text = String::from_utf8_lossy(&slice[..valid_len]).to_string();
+                                    (last_progress_bytes + valid_len, Some(text))
+                                } else {
+                                    (last_progress_bytes, None)
+                                }
+                            } else {
+                                (last_progress_bytes, None)
+                            }
+                        };
+                        if let Some(chunk) = chunk_opt {
+                            (**cb)(&AiProgress {
+                                elapsed_secs: started.elapsed().as_secs(),
+                                output_bytes: cur_bytes,
+                                chunk,
+                            });
+                            last_progress_bytes = cur_bytes;
+                        }
+                        last_progress_tick = now;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => {
+                let msg = format!("AI CLI wait error: {e}");
+                logger::error("ai-cli", &msg);
+                return Err(msg);
+            }
+        }
+    };
+
+    let elapsed_ms = started.elapsed().as_millis();
+
+    if timed_out {
+        let _ = child.kill();
+        let _ = child.wait();
+        let out_bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let err_bytes = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stderr_clean = strip_ansi_codes(&String::from_utf8_lossy(&err_bytes))
+            .trim()
+            .to_string();
+        let stdout_clean = strip_ansi_codes(&String::from_utf8_lossy(&out_bytes))
+            .trim()
+            .to_string();
+        let mut detail = String::new();
+        if !stderr_clean.is_empty() {
+            detail.push_str(&format!(
+                " stderr: {}",
+                truncate_for_log(&stderr_clean, 400)
+            ));
+        }
+        if !stdout_clean.is_empty() {
+            detail.push_str(&format!(
+                " partial output: {}",
+                truncate_for_log(&stdout_clean, 400)
+            ));
+        }
+        let msg = format!(
+            "AI CLI `{trimmed}` timed out after {timeout_secs}s (elapsed {elapsed_ms}ms, received {} bytes of output){detail}. \
+             You can raise the timeout in AI settings (default {DEFAULT_CLI_TIMEOUT_SECS}s).",
+            out_bytes.len()
+        );
+        logger::error("ai-cli", &msg);
+        return Err(msg);
+    }
+
+    let status = status.expect("loop only exits None when timed out");
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
+    let out_bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let err_bytes = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let stdout_clean = strip_ansi_codes(&String::from_utf8_lossy(&out_bytes));
+    let stderr_clean = strip_ansi_codes(&String::from_utf8_lossy(&err_bytes))
+        .trim()
+        .to_string();
+
+    if !status.success() {
+        let msg = if stderr_clean.is_empty() {
+            format!("AI CLI `{trimmed}` exited with {status}")
+        } else {
+            format!("AI CLI failed: {}", truncate_for_log(&stderr_clean, 500))
+        };
+        logger::error("ai-cli", format!("FAIL ({elapsed_ms}ms) {msg}"));
+        return Err(msg);
+    }
+
+    if stdout_clean.trim().is_empty() && !stderr_clean.is_empty() {
+        let msg = format!(
+            "AI CLI returned no stdout. stderr: {}",
+            truncate_for_log(&stderr_clean, 500)
+        );
+        logger::error("ai-cli", format!("EMPTY ({elapsed_ms}ms) {msg}"));
+        return Err(msg);
+    }
+
+    logger::info(
+        "ai-cli",
+        format!("OK ({elapsed_ms}ms) stdout_bytes={}", stdout_clean.len()),
+    );
+    Ok(stdout_clean)
 }
 
 pub fn fetch_repo(repo_path: &str) -> Result<RepoInfo, String> {
@@ -1518,6 +3053,7 @@ pub fn save_and_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn parses_commit_log_lines() {
@@ -1750,5 +3286,93 @@ mod tests {
         assert_eq!(cur.behind_count, 2);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn ai_config_with_timeout(secs: Option<u64>) -> AiCommitConfig {
+        AiCommitConfig {
+            provider: "cli".to_string(),
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            cli_command: "true".to_string(),
+            language: "zh".to_string(),
+            custom_prompt: String::new(),
+            cli_timeout_secs: secs,
+        }
+    }
+
+    #[test]
+    fn cli_timeout_defaults_to_600_and_clamps() {
+        let cfg: AiCommitConfig = serde_json::from_str(
+            r#"{"provider":"cli","baseUrl":"","apiKey":"","model":"","cliCommand":"true","language":"zh","customPrompt":""}"#,
+        )
+        .expect("legacy config without cliTimeoutSecs should deserialize");
+        assert_eq!(cfg.cli_timeout_secs(), 600);
+
+        assert_eq!(ai_config_with_timeout(None).cli_timeout_secs(), 600);
+        assert_eq!(ai_config_with_timeout(Some(0)).cli_timeout_secs(), 10);
+        assert_eq!(ai_config_with_timeout(Some(5)).cli_timeout_secs(), 10);
+        assert_eq!(ai_config_with_timeout(Some(300)).cli_timeout_secs(), 300);
+        assert_eq!(ai_config_with_timeout(Some(99_999)).cli_timeout_secs(), 1800);
+    }
+
+    #[test]
+    fn call_ai_cli_runs_in_given_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitmerged-test-ai-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let out = call_ai_cli_in_dir("pwd", &dir.to_string_lossy(), "", 60, None)
+            .expect("pwd should succeed");
+        let expected = fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            std::path::PathBuf::from(out.trim()),
+            expected,
+            "CLI should run inside the given cwd"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn call_ai_cli_times_out_per_config_and_reports_partial_output_with_progress() {
+        // Use a fast, rc-free shell so the echo fires within the 1s window
+        // (the user's real zsh can take seconds just to source its rc).
+        std::env::set_var("SHELL", "/bin/sh");
+        let started = Instant::now();
+        let mut events: Vec<AiProgress> = Vec::new();
+        {
+            let mut cb = |p: &AiProgress| events.push(p.clone());
+            let err = call_ai_cli_in_dir(
+                "echo partial-ai-output; sleep 99",
+                "",
+                "",
+                1,
+                Some(&mut cb),
+            )
+            .expect_err("sleeping CLI must time out");
+            assert!(
+                err.contains("timed out after 1s"),
+                "error should mention the configured timeout, got: {err}"
+            );
+            assert!(
+                err.contains("partial-ai-output"),
+                "error should include partial captured output, got: {err}"
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "timeout should follow the configured 1s, not a hardcoded constant"
+        );
+        assert!(
+            events.iter().any(|e| e.output_bytes > 0 || !e.chunk.is_empty()),
+            "progress events should stream captured output, got: {events:?}"
+        );
     }
 }

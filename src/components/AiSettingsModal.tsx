@@ -1,0 +1,800 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import { Check, FileText, FolderOpen, Play, Plus, RefreshCw, RotateCcw, Sparkles, Star, Trash2, X, Zap } from "lucide-react";
+import type { AiCommitConfig, AiProvider, CommitTemplate, SkillEntry } from "../types";
+import { useI18n } from "../i18n";
+
+const AI_CONFIG_KEY = "gitmerged.aiCommitConfig";
+const TEMPLATES_KEY = "gitmerged.commitTemplates";
+const ACTIVE_TEMPLATE_KEY = "gitmerged.activeTemplateId";
+const PR_TEMPLATE_KEY = "gitmerged.prTemplate";
+const ENABLED_SKILLS_KEY = "gitmerged.enabledSkillPaths";
+const DEFAULT_SKILL_KEY = "gitmerged.defaultSkillPath";
+const EXTRA_SKILL_DIRS_KEY = "gitmerged.extraSkillDirs";
+
+export function loadPrTemplate(): string {
+  try {
+    return localStorage.getItem(PR_TEMPLATE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function savePrTemplate(value: string) {
+  try {
+    localStorage.setItem(PR_TEMPLATE_KEY, value);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadDefaultSkillPath(): string | null {
+  try {
+    return localStorage.getItem(DEFAULT_SKILL_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveDefaultSkillPath(path: string | null) {
+  try {
+    if (path) localStorage.setItem(DEFAULT_SKILL_KEY, path);
+    else localStorage.removeItem(DEFAULT_SKILL_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadEnabledSkillPaths(): string[] {
+  try {
+    const raw = localStorage.getItem(ENABLED_SKILLS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === "string");
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function saveEnabledSkillPaths(paths: string[]) {
+  try {
+    localStorage.setItem(ENABLED_SKILLS_KEY, JSON.stringify(paths));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadExtraSkillDirs(): string[] {
+  try {
+    const raw = localStorage.getItem(EXTRA_SKILL_DIRS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === "string");
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function saveExtraSkillDirs(dirs: string[]) {
+  try {
+    localStorage.setItem(EXTRA_SKILL_DIRS_KEY, JSON.stringify(dirs));
+  } catch {
+    // ignore
+  }
+}
+
+export const DEFAULT_AI_CONFIG: AiCommitConfig = {
+  provider: "openai",
+  baseUrl: "https://api.openai.com/v1",
+  apiKey: "",
+  model: "gpt-4o-mini",
+  cliCommand: "claude -p",
+  language: "zh",
+  customPrompt: "",
+  cliTimeoutSecs: 600,
+};
+
+export const DEFAULT_COMMIT_TEMPLATES: CommitTemplate[] = [
+  {
+    id: "conventional",
+    name: "Conventional Commits",
+    content: "feat(scope): 简述本次改动\n\n- 主要变更点 1\n- 主要变更点 2",
+  },
+  {
+    id: "bugfix",
+    name: "Bug Fix (原因/方案)",
+    content: "fix: 修复问题描述\n\n原因：\n方案：",
+  },
+  {
+    id: "ticket",
+    name: "任务/需求关联",
+    content: "feat: [#任务号] 简述需求改动\n\n- 变更内容：\n- 影响范围：",
+  },
+];
+
+export function loadAiConfig(): AiCommitConfig {
+  try {
+    const raw = localStorage.getItem(AI_CONFIG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return { ...DEFAULT_AI_CONFIG, ...parsed };
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_AI_CONFIG };
+}
+
+export function saveAiConfig(cfg: AiCommitConfig) {
+  try {
+    localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore
+  }
+}
+
+export function isAiConfigured(cfg: AiCommitConfig): boolean {
+  if (cfg.provider === "cli") {
+    return cfg.cliCommand.trim().length > 0;
+  }
+  if (cfg.provider === "anthropic") {
+    return cfg.apiKey.trim().length > 0 && cfg.model.trim().length > 0;
+  }
+  const base = cfg.baseUrl.trim();
+  const isLocal = base.includes("localhost") || base.includes("127.0.0.1");
+  return base.length > 0 && cfg.model.trim().length > 0 && (isLocal || cfg.apiKey.trim().length > 0);
+}
+
+export function loadCommitTemplates(): CommitTemplate[] {
+  try {
+    const raw = localStorage.getItem(TEMPLATES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_COMMIT_TEMPLATES;
+}
+
+export function saveCommitTemplates(list: CommitTemplate[]) {
+  try {
+    localStorage.setItem(TEMPLATES_KEY, JSON.stringify(list));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadActiveTemplateId(): string | null {
+  try {
+    return localStorage.getItem(ACTIVE_TEMPLATE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveTemplateId(id: string | null) {
+  try {
+    if (id) localStorage.setItem(ACTIVE_TEMPLATE_KEY, id);
+    else localStorage.removeItem(ACTIVE_TEMPLATE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+interface AiSettingsModalProps {
+  initialTab?: "ai" | "templates" | "skills";
+  repoPath?: string;
+  config: AiCommitConfig;
+  templates: CommitTemplate[];
+  activeTemplateId: string | null;
+  onSaveConfig: (cfg: AiCommitConfig) => void;
+  onSaveTemplates: (list: CommitTemplate[]) => void;
+  onApplyTemplate: (tpl: CommitTemplate) => void;
+  onRunSkill?: (skillPath: string) => void;
+  onClose: () => void;
+}
+
+const PRESETS: Array<{ label: string; patch: Partial<AiCommitConfig> }> = [
+  {
+    label: "OpenAI",
+    patch: { provider: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  },
+  {
+    label: "DeepSeek",
+    patch: { provider: "openai", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  },
+  {
+    label: "火山方舟 Ark",
+    patch: {
+      provider: "openai",
+      baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+      model: "doubao-seed-1-6-250615",
+    },
+  },
+  {
+    label: "Ollama (本地)",
+    patch: { provider: "openai", baseUrl: "http://localhost:11434/v1", model: "qwen2.5-coder:7b", apiKey: "" },
+  },
+  {
+    label: "Claude API",
+    patch: { provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-haiku-4-5" },
+  },
+  {
+    label: "Antigravity CLI",
+    patch: { provider: "cli", cliCommand: "agy -p" },
+  },
+  {
+    label: "Claude CLI",
+    patch: { provider: "cli", cliCommand: "claude -p" },
+  },
+  {
+    label: "OpenCode CLI",
+    patch: { provider: "cli", cliCommand: "opencode run --pure" },
+  },
+  {
+    label: "Codex CLI",
+    patch: { provider: "cli", cliCommand: "codex exec -" },
+  },
+];
+
+export function AiSettingsModal({
+  initialTab = "ai",
+  repoPath,
+  config,
+  templates,
+  activeTemplateId,
+  onSaveConfig,
+  onSaveTemplates,
+  onApplyTemplate,
+  onRunSkill,
+  onClose,
+}: AiSettingsModalProps) {
+  const { t } = useI18n();
+  const [tab, setTab] = useState<"ai" | "templates" | "skills">(initialTab);
+  const [draft, setDraft] = useState<AiCommitConfig>(config);
+  const [newName, setNewName] = useState("");
+  const [newContent, setNewContent] = useState("");
+  const [skills, setSkills] = useState<SkillEntry[]>([]);
+  const [loadingSkills, setLoadingSkills] = useState(false);
+  const [enabledSkills, setEnabledSkills] = useState<string[]>(loadEnabledSkillPaths);
+  const [defaultSkillPath, setDefaultSkillPath] = useState<string | null>(loadDefaultSkillPath);
+  const [prTemplate, setPrTemplate] = useState<string>(loadPrTemplate);
+  const [extraDirsText, setExtraDirsText] = useState<string>(() =>
+    loadExtraSkillDirs().join("\n")
+  );
+
+  const handlePrTemplateChange = (val: string) => {
+    setPrTemplate(val);
+    savePrTemplate(val);
+  };
+
+  const handlePickPrTemplateFile = async () => {
+    try {
+      const picked = await open({
+        directory: false,
+        multiple: false,
+        filters: [{ name: "Markdown / Text", extensions: ["md", "txt"] }],
+      });
+      if (typeof picked === "string" && picked.length > 0) {
+        handlePrTemplateChange(picked);
+      }
+    } catch {
+      // ignore dialog errors
+    }
+  };
+
+  const toggleDefaultSkill = (path: string) => {
+    const next = defaultSkillPath === path ? null : path;
+    setDefaultSkillPath(next);
+    saveDefaultSkillPath(next);
+  };
+  const [detectedClis, setDetectedClis] = useState<
+    Array<{ id: string; label: string; command: string; available: boolean }>
+  >([]);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const handleTestConnection = async () => {
+    if (testing) return;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await invoke<string>("test_ai_connection_cmd", { config: draft });
+      setTestResult({ ok: true, text: `${t("ai.testOk")} ${res}` });
+    } catch (e) {
+      setTestResult({ ok: false, text: String(e) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  useEffect(() => {
+    invoke<Array<{ id: string; label: string; command: string; available: boolean }>>(
+      "detect_ai_clis_cmd"
+    )
+      .then((list) => setDetectedClis(list))
+      .catch(() => setDetectedClis([]));
+  }, []);
+
+  const scanSkills = (dirs?: string[]) => {
+    setLoadingSkills(true);
+    const extraDirs =
+      dirs ??
+      extraDirsText
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    invoke<SkillEntry[]>("discover_skills_cmd", {
+      repoPath: repoPath ?? null,
+      extraDirs,
+    })
+      .then((list) => setSkills(list))
+      .catch(() => setSkills([]))
+      .finally(() => setLoadingSkills(false));
+  };
+
+  useEffect(() => {
+    if (tab === "skills") {
+      scanSkills();
+    }
+  }, [tab]);
+
+  const toggleSkillEnabled = (path: string) => {
+    setEnabledSkills((prev) => {
+      const next = prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path];
+      saveEnabledSkillPaths(next);
+      return next;
+    });
+  };
+
+  const handleSaveExtraDirs = () => {
+    const dirs = extraDirsText
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    saveExtraSkillDirs(dirs);
+    scanSkills(dirs);
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const clampCliTimeout = (val?: number) => {
+    if (typeof val !== "number" || !Number.isFinite(val)) return 600;
+    return Math.min(1800, Math.max(10, Math.round(val)));
+  };
+
+  const handleSave = () => {
+    onSaveConfig({
+      ...draft,
+      cliTimeoutSecs: clampCliTimeout(draft.cliTimeoutSecs),
+    });
+    onClose();
+  };
+
+  const handleAddTemplate = () => {
+    const name = newName.trim();
+    const content = newContent.trim();
+    if (!name || !content) return;
+    const next: CommitTemplate[] = [
+      ...templates,
+      { id: `tpl-${Date.now()}`, name, content },
+    ];
+    onSaveTemplates(next);
+    setNewName("");
+    setNewContent("");
+  };
+
+  const handleDeleteTemplate = (id: string) => {
+    onSaveTemplates(templates.filter((tpl) => tpl.id !== id));
+  };
+
+  const handleResetTemplates = () => {
+    onSaveTemplates(DEFAULT_COMMIT_TEMPLATES);
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card modal-ai" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div className="modal-title">
+            <Sparkles size={14} className="icon-accent" />
+            <span>{t("ai.modalTitle")}</span>
+          </div>
+          <button className="icon-btn" onClick={onClose}>
+            <X size={14} />
+          </button>
+        </div>
+
+        <div className="ai-modal-tabs">
+          <button
+            className={`commit-subtab ${tab === "ai" ? "active" : ""}`}
+            onClick={() => setTab("ai")}
+          >
+            <Sparkles size={12} /> {t("ai.tabAi")}
+          </button>
+          <button
+            className={`commit-subtab ${tab === "templates" ? "active" : ""}`}
+            onClick={() => setTab("templates")}
+          >
+            <FileText size={12} /> {t("ai.tabTemplates")} ({templates.length})
+          </button>
+          <button
+            className={`commit-subtab ${tab === "skills" ? "active" : ""}`}
+            onClick={() => setTab("skills")}
+          >
+            <Zap size={12} /> {t("ai.tabSkills")}
+          </button>
+        </div>
+
+        {tab === "ai" ? (
+          <>
+            <div className="modal-body ai-settings-body">
+              <div className="ai-preset-row">
+                <span className="modal-label">{t("ai.quickPresets")}</span>
+                <div className="ai-preset-chips">
+                  {PRESETS.map((p) => (
+                    <button
+                      key={p.label}
+                      className="btn-tiny"
+                      onClick={() => setDraft((prev) => ({ ...prev, ...p.patch }))}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="modal-field">
+                <span className="modal-label">{t("ai.providerLabel")}</span>
+                <select
+                  className="modal-input"
+                  value={draft.provider}
+                  onChange={(e) =>
+                    setDraft((prev) => ({ ...prev, provider: e.target.value as AiProvider }))
+                  }
+                >
+                  <option value="openai">{t("ai.providerOpenai")}</option>
+                  <option value="anthropic">{t("ai.providerAnthropic")}</option>
+                  <option value="cli">{t("ai.providerCli")}</option>
+                </select>
+              </label>
+
+              {draft.provider === "cli" ? (
+                <>
+                  {detectedClis.length > 0 && (
+                    <div className="ai-preset-chips">
+                      {detectedClis.map((cli) => (
+                        <button
+                          key={cli.id}
+                          className="btn-tiny"
+                          style={{
+                            opacity: cli.available ? 1 : 0.45,
+                            borderColor: cli.available ? "rgba(89, 204, 116, 0.45)" : undefined,
+                          }}
+                          onClick={() =>
+                            setDraft((prev) => ({ ...prev, cliCommand: cli.command }))
+                          }
+                          title={cli.available ? `${cli.label} (installed)` : `${cli.label} (not found in PATH)`}
+                        >
+                          {cli.available ? "● " : "○ "}
+                          {cli.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <label className="modal-field">
+                    <span className="modal-label">{t("ai.cliCommand")}</span>
+                    <input
+                      className="modal-input"
+                      value={draft.cliCommand}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, cliCommand: e.target.value }))
+                      }
+                      placeholder="claude -p / opencode run / codex exec -"
+                    />
+                  </label>
+                  <label className="modal-field">
+                    <span className="modal-label">{t("ai.cliTimeout")}</span>
+                    <input
+                      className="modal-input"
+                      type="number"
+                      min={10}
+                      max={1800}
+                      value={draft.cliTimeoutSecs ?? ""}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        setDraft((prev) => ({
+                          ...prev,
+                          cliTimeoutSecs: raw === "" ? undefined : Number(raw),
+                        }));
+                      }}
+                      onBlur={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          cliTimeoutSecs: clampCliTimeout(prev.cliTimeoutSecs),
+                        }))
+                      }
+                      placeholder="600"
+                    />
+                    <span className="modal-hint">{t("ai.cliTimeoutHint")}</span>
+                  </label>
+                </>
+              ) : (
+                <>
+                  <label className="modal-field">
+                    <span className="modal-label">{t("ai.baseUrl")}</span>
+                    <input
+                      className="modal-input"
+                      value={draft.baseUrl}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, baseUrl: e.target.value }))
+                      }
+                      placeholder="https://api.openai.com/v1"
+                    />
+                  </label>
+                  <label className="modal-field">
+                    <span className="modal-label">{t("ai.apiKey")}</span>
+                    <input
+                      className="modal-input"
+                      type="password"
+                      value={draft.apiKey}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, apiKey: e.target.value }))
+                      }
+                      placeholder="sk-..."
+                    />
+                  </label>
+                  <label className="modal-field">
+                    <span className="modal-label">{t("ai.model")}</span>
+                    <input
+                      className="modal-input"
+                      value={draft.model}
+                      onChange={(e) =>
+                        setDraft((prev) => ({ ...prev, model: e.target.value }))
+                      }
+                      placeholder="gpt-4o-mini"
+                    />
+                  </label>
+                </>
+              )}
+
+              <label className="modal-field">
+                <span className="modal-label">{t("ai.language")}</span>
+                <select
+                  className="modal-input"
+                  value={draft.language}
+                  onChange={(e) =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      language: e.target.value === "en" ? "en" : "zh",
+                    }))
+                  }
+                >
+                  <option value="zh">{t("ai.langZh")}</option>
+                  <option value="en">{t("ai.langEn")}</option>
+                </select>
+              </label>
+
+              <label className="modal-field">
+                <span className="modal-label">{t("ai.customPrompt")}</span>
+                <textarea
+                  className="modal-input ai-textarea"
+                  rows={2}
+                  value={draft.customPrompt}
+                  onChange={(e) =>
+                    setDraft((prev) => ({ ...prev, customPrompt: e.target.value }))
+                  }
+                  placeholder={t("ai.customPromptPlaceholder")}
+                />
+              </label>
+
+              {testResult && (
+                <div className={testResult.ok ? "skill-ok-box" : "skill-error-box"}>
+                  {testResult.text}
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                className="btn btn-sm"
+                disabled={testing}
+                onClick={() => void handleTestConnection()}
+                style={{ marginRight: "auto" }}
+              >
+                {testing ? <RefreshCw size={12} className="spin" /> : <Play size={12} />}{" "}
+                {testing ? t("ai.testing") : t("ai.testBtn")}
+              </button>
+              <button className="btn btn-sm" onClick={onClose}>
+                {t("branch.cancel")}
+              </button>
+              <button className="btn btn-sm btn-primary" onClick={handleSave}>
+                <Check size={12} /> {t("ai.save")}
+              </button>
+            </div>
+          </>
+        ) : tab === "templates" ? (
+          <div className="modal-body ai-settings-body">
+            <div className="tpl-list">
+              {templates.map((tpl) => (
+                <div
+                  key={tpl.id}
+                  className={`tpl-card ${activeTemplateId === tpl.id ? "is-active" : ""}`}
+                >
+                  <div className="tpl-card-head">
+                    <span className="tpl-card-name">{tpl.name}</span>
+                    <div className="inline-btns">
+                      <button
+                        className="btn-tiny"
+                        onClick={() => {
+                          onApplyTemplate(tpl);
+                          onClose();
+                        }}
+                      >
+                        {t("tpl.apply")}
+                      </button>
+                      <button
+                        className="btn-tiny btn-tiny-danger"
+                        onClick={() => handleDeleteTemplate(tpl.id)}
+                      >
+                        <Trash2 size={10} />
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="tpl-card-preview">{tpl.content}</pre>
+                </div>
+              ))}
+            </div>
+
+            <div className="tpl-add-box">
+              <input
+                className="modal-input"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder={t("tpl.newNamePlaceholder")}
+              />
+              <textarea
+                className="modal-input ai-textarea"
+                rows={3}
+                value={newContent}
+                onChange={(e) => setNewContent(e.target.value)}
+                placeholder={t("tpl.newContentPlaceholder")}
+              />
+              <div className="tpl-add-actions">
+                <button className="btn btn-sm" onClick={handleResetTemplates}>
+                  <RotateCcw size={11} /> {t("tpl.resetDefaults")}
+                </button>
+                <button
+                  className="btn btn-sm btn-primary"
+                  disabled={!newName.trim() || !newContent.trim()}
+                  onClick={handleAddTemplate}
+                >
+                  <Plus size={12} /> {t("tpl.add")}
+                </button>
+              </div>
+            </div>
+
+            <div className="tpl-add-box">
+              <div className="tpl-card-head">
+                <span className="modal-label">{t("tpl.prTitle")}</span>
+                <div className="inline-btns">
+                  <button className="btn-tiny" onClick={() => void handlePickPrTemplateFile()}>
+                    <FolderOpen size={10} /> {t("tpl.pickFile")}
+                  </button>
+                  {prTemplate && (
+                    <button className="btn-tiny" onClick={() => handlePrTemplateChange("")}>
+                      {t("tpl.clearPr")}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <textarea
+                className="modal-input ai-textarea"
+                rows={4}
+                value={prTemplate}
+                onChange={(e) => handlePrTemplateChange(e.target.value)}
+                placeholder={t("tpl.prPlaceholder")}
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="modal-body ai-settings-body">
+            <div className="skill-inject-hint">
+              {draft.provider === "cli" ? t("skills.cliModeHint") : t("skills.injectHint")}
+            </div>
+
+            <div className="tpl-list">
+              {loadingSkills ? (
+                <div className="empty-hint">
+                  <RefreshCw size={12} className="spin" />
+                </div>
+              ) : skills.length === 0 ? (
+                <div className="empty-hint">{t("skills.empty")}</div>
+              ) : (
+                skills.map((s) => {
+                  const isCliMode = draft.provider === "cli";
+                  const checked = !isCliMode && enabledSkills.includes(s.path);
+                  const isDefault = defaultSkillPath === s.path;
+                  return (
+                    <div
+                      key={s.path}
+                      className={`tpl-card ${checked || isDefault ? "is-active" : ""}`}
+                    >
+                      <div className="tpl-card-head">
+                        <label className="modal-checkbox">
+                          {!isCliMode && (
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleSkillEnabled(s.path)}
+                            />
+                          )}
+                          <span className="tpl-card-name">{s.name}</span>
+                          <span className="tree-count">{s.source}</span>
+                        </label>
+                        <div className="inline-btns">
+                          <button
+                            className={`btn-tiny ${isDefault ? "btn-tpl-active" : ""}`}
+                            onClick={() => toggleDefaultSkill(s.path)}
+                          >
+                            <Star size={10} />{" "}
+                            {isDefault ? t("skills.defaultBadge") : t("skills.setDefault")}
+                          </button>
+                          {onRunSkill && (
+                            <button
+                              className="btn-tiny"
+                              onClick={() => {
+                                onClose();
+                                onRunSkill(s.path);
+                              }}
+                            >
+                              <Play size={10} /> {t("skills.runNow")}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {s.description && (
+                        <div className="skill-item-desc">{s.description}</div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="tpl-add-box">
+              <span className="modal-label">{t("skills.extraDirs")}</span>
+              <textarea
+                className="modal-input ai-textarea"
+                rows={2}
+                value={extraDirsText}
+                onChange={(e) => setExtraDirsText(e.target.value)}
+                placeholder="/path/to/custom/skills"
+              />
+              <div className="tpl-add-actions">
+                <span />
+                <button className="btn btn-sm" onClick={handleSaveExtraDirs}>
+                  <RefreshCw size={11} /> {t("skills.rescan")}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

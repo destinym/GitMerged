@@ -3,12 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   GitCommitHorizontal,
   Search,
-  FileCode2,
   RefreshCw,
   GitCompareArrows,
   RotateCcw,
   GitPullRequestArrow,
   ListOrdered,
+  FolderTree,
+  List,
+  History,
   X,
 } from "lucide-react";
 import type {
@@ -21,7 +23,16 @@ import type {
   TwoWayDiffData,
 } from "../types";
 import { DiffViewer } from "./DiffViewer";
+import {
+  FileChangeList,
+  loadFileViewMode,
+  saveFileViewMode,
+  type FileViewMode,
+} from "./FileChangeList";
+import { FileHistoryModal } from "./FileHistoryModal";
+import { ReflogModal } from "./ReflogModal";
 import { InteractiveRebaseModal } from "./InteractiveRebaseModal";
+import { ResizeHandle, usePersistedSize } from "./ResizeHandle";
 import { useI18n } from "../i18n";
 
 interface GitLogViewProps {
@@ -121,6 +132,28 @@ export function GitLogView({
   onError,
 }: GitLogViewProps) {
   const { t } = useI18n();
+  const [logTopHeight, setLogTopHeight] = usePersistedSize(
+    "gitmerged.layout.logTopHeight",
+    260,
+    120,
+    680
+  );
+  const [filesWidth, setFilesWidth] = usePersistedSize(
+    "gitmerged.layout.logFilesWidth",
+    260,
+    180,
+    520
+  );
+  const [fileViewMode, setFileViewMode] = useState<FileViewMode>(loadFileViewMode);
+  const [historyFile, setHistoryFile] = useState<string | null>(null);
+  const [reflogOpen, setReflogOpen] = useState(false);
+  const toggleFileViewMode = () => {
+    setFileViewMode((prev) => {
+      const next: FileViewMode = prev === "tree" ? "flat" : "tree";
+      saveFileViewMode(next);
+      return next;
+    });
+  };
   const [branchFilter, setBranchFilter] = useState<string>("");
   const [authorFilter, setAuthorFilter] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -392,6 +425,9 @@ export function GitLogView({
           <span className="muted-meta">
             {t("log.commitCount", { count: filteredCommits.length })}
           </span>
+          <button className="btn btn-sm" onClick={() => setReflogOpen(true)}>
+            <History size={12} /> {t("reflog.btn")}
+          </button>
           <button className="btn btn-sm" onClick={loadLog} disabled={loadingLog}>
             <RefreshCw size={12} /> {t("log.reload")}
           </button>
@@ -419,7 +455,7 @@ export function GitLogView({
       {logError && <div className="inline-error">{logError}</div>}
 
       <div className="log-split">
-        <div className="commit-list-pane">
+        <div className="commit-list-pane" style={{ height: `${logTopHeight}px` }}>
           {loadingLog && commits.length === 0 ? (
             <div className="empty-state">{t("log.loading")}</div>
           ) : filteredCommits.length === 0 ? (
@@ -479,10 +515,26 @@ export function GitLogView({
           )}
         </div>
 
+        <ResizeHandle
+          direction="vertical"
+          onDragDelta={(delta) => setLogTopHeight((h) => h + delta)}
+          onDoubleClick={() => setLogTopHeight(260)}
+          title={t("layout.dragResizeVertical")}
+        />
+
         <div className="commit-detail-pane">
-          <div className="changed-files-column">
-            <div className="pane-header">
-              {t("log.changedFiles")} {selectedCommit ? `(${files.length})` : ""}
+          <div className="changed-files-column" style={{ width: `${filesWidth}px` }}>
+            <div className="pane-header pane-header-row">
+              <span>
+                {t("log.changedFiles")} {selectedCommit ? `(${files.length})` : ""}
+              </span>
+              <button
+                className="icon-btn"
+                onClick={toggleFileViewMode}
+                title={fileViewMode === "tree" ? t("files.viewFlat") : t("files.viewTree")}
+              >
+                {fileViewMode === "tree" ? <List size={12} /> : <FolderTree size={12} />}
+              </button>
             </div>
             {selectedCommit && (
               <div className="commit-summary-card">
@@ -551,33 +603,53 @@ export function GitLogView({
               ) : files.length === 0 ? (
                 <div className="empty-hint">{t("log.noFileChanges")}</div>
               ) : (
-                files.map((f) => (
-                  <button
-                    key={`${f.status}:${f.path}`}
-                    className={`changed-file-item ${
-                      selectedFile?.path === f.path ? "active" : ""
-                    }`}
-                    onClick={() => setSelectedFile(f)}
-                    title={f.path}
-                  >
-                    <span className={`file-status status-${f.status}`}>{f.status}</span>
-                    <FileCode2 size={12} className="muted-icon" />
-                    <span className="conflict-path">{f.path}</span>
-                  </button>
-                ))
+                <FileChangeList
+                  items={files}
+                  mode={fileViewMode}
+                  selectedPath={selectedFile?.path ?? null}
+                  onSelect={(f) => setSelectedFile(f)}
+                  onShowHistory={(p) => setHistoryFile(p)}
+                />
               )}
             </div>
           </div>
+
+          <ResizeHandle
+            direction="horizontal"
+            onDragDelta={(delta) => setFilesWidth((w) => w + delta)}
+            onDoubleClick={() => setFilesWidth(260)}
+            title={t("layout.dragResize")}
+          />
 
           <div className="commit-diff-column">
             <DiffViewer
               diff={diffData}
               loading={loadingDiff}
+              repoPath={repoPath}
+              blameRev={selectedCommit?.hash ?? null}
               emptyText={t("log.selectFileDiff")}
             />
           </div>
         </div>
       </div>
+
+      {historyFile && (
+        <FileHistoryModal
+          repoPath={repoPath}
+          filePath={historyFile}
+          onClose={() => setHistoryFile(null)}
+        />
+      )}
+
+      {reflogOpen && (
+        <ReflogModal
+          repoPath={repoPath}
+          disabled={disabled}
+          onResetDone={(nextRepo, msg) => onRepoUpdated(nextRepo, msg)}
+          onError={onError}
+          onClose={() => setReflogOpen(false)}
+        />
+      )}
 
       {rebaseModal && (
         <InteractiveRebaseModal

@@ -3,18 +3,27 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Archive,
   Check,
+  ChevronDown,
   CornerUpLeft,
-  FileCode2,
+  FileText,
+  FolderTree,
+  List,
   Play,
   Plus,
   RefreshCw,
-  RotateCcw,
+  Settings,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
   X,
+  Zap,
 } from "lucide-react";
 import type {
+  AiCommitConfig,
   CommitResult,
+  CommitTemplate,
+  DiffChange,
   MergeResult,
   RepoInfo,
   StashEntry,
@@ -22,6 +31,28 @@ import type {
   WorkingChangeEntry,
 } from "../types";
 import { DiffViewer } from "./DiffViewer";
+import { AiProgressPanel } from "./AiProgressPanel";
+import { useAiProgress } from "../hooks/useAiProgress";
+import {
+  FileChangeList,
+  loadFileViewMode,
+  saveFileViewMode,
+  type FileViewMode,
+} from "./FileChangeList";
+import { FileHistoryModal } from "./FileHistoryModal";
+import {
+  AiSettingsModal,
+  isAiConfigured,
+  loadActiveTemplateId,
+  loadAiConfig,
+  loadCommitTemplates,
+  loadEnabledSkillPaths,
+  saveActiveTemplateId,
+  saveAiConfig,
+  saveCommitTemplates,
+} from "./AiSettingsModal";
+import { AiOutputModal, SkillRunnerModal } from "./SkillRunnerModal";
+import { ResizeHandle, usePersistedSize } from "./ResizeHandle";
 import { useI18n } from "../i18n";
 
 interface CommitViewProps {
@@ -44,6 +75,128 @@ export function CommitView({
   onError,
 }: CommitViewProps) {
   const { t } = useI18n();
+  const [leftWidth, setLeftWidth] = usePersistedSize(
+    "gitmerged.layout.commitLeftWidth",
+    290,
+    180,
+    560
+  );
+  const [fileViewMode, setFileViewMode] = useState<FileViewMode>(loadFileViewMode);
+  const [historyFile, setHistoryFile] = useState<string | null>(null);
+  const [aiConfig, setAiConfig] = useState<AiCommitConfig>(loadAiConfig);
+  const [templates, setTemplates] = useState<CommitTemplate[]>(loadCommitTemplates);
+  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(loadActiveTemplateId);
+  const [tplMenuOpen, setTplMenuOpen] = useState(false);
+  const [aiModalTab, setAiModalTab] = useState<"ai" | "templates" | "skills" | null>(null);
+  const [generatingAi, setGeneratingAi] = useState(false);
+  const [reviewingAi, setReviewingAi] = useState(false);
+  const [reviewOutput, setReviewOutput] = useState<string | null>(null);
+  const [skillRunnerPath, setSkillRunnerPath] = useState<string | null | undefined>(undefined);
+  const commitProgress = useAiProgress();
+  const reviewProgress = useAiProgress();
+
+  const activeTemplate = templates.find((tpl) => tpl.id === activeTemplateId) ?? null;
+
+  useEffect(() => {
+    if (!tplMenuOpen) return;
+    const close = () => setTplMenuOpen(false);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [tplMenuOpen]);
+
+  const handleSaveAiConfig = (next: AiCommitConfig) => {
+    setAiConfig(next);
+    saveAiConfig(next);
+  };
+
+  const handleSaveTemplates = (next: CommitTemplate[]) => {
+    setTemplates(next);
+    saveCommitTemplates(next);
+    if (activeTemplateId && !next.some((tpl) => tpl.id === activeTemplateId)) {
+      setActiveTemplateId(null);
+      saveActiveTemplateId(null);
+    }
+  };
+
+  const handleApplyTemplate = (tpl: CommitTemplate | null) => {
+    const id = tpl?.id ?? null;
+    setActiveTemplateId(id);
+    saveActiveTemplateId(id);
+    if (tpl) {
+      setMessage(tpl.content);
+    }
+    setTplMenuOpen(false);
+  };
+
+  const handleGenerateAiCommit = async () => {
+    if (generatingAi || disabled) return;
+    const freshConfig = loadAiConfig();
+    setAiConfig(freshConfig);
+    if (!isAiConfigured(freshConfig)) {
+      onError(t("ai.notConfigured"));
+      setAiModalTab("ai");
+      return;
+    }
+    const files = Array.from(checkedPaths);
+    if (files.length === 0) return;
+    setGeneratingAi(true);
+    const progressChannel = commitProgress.start();
+    try {
+      const generated = await invoke<string>("generate_ai_commit_cmd", {
+        repoPath,
+        files,
+        template: activeTemplate?.content ?? null,
+        skillPaths: loadEnabledSkillPaths(),
+        config: freshConfig,
+        progress: progressChannel,
+      });
+      setMessage(generated);
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      commitProgress.stop();
+      setGeneratingAi(false);
+    }
+  };
+
+  const handleAiReview = async () => {
+    if (reviewingAi || disabled) return;
+    const freshConfig = loadAiConfig();
+    setAiConfig(freshConfig);
+    if (!isAiConfigured(freshConfig)) {
+      onError(t("ai.notConfigured"));
+      setAiModalTab("ai");
+      return;
+    }
+    const files = Array.from(checkedPaths);
+    if (files.length === 0) return;
+    setReviewingAi(true);
+    setReviewOutput("");
+    const progressChannel = reviewProgress.start();
+    try {
+      const report = await invoke<string>("ai_review_changes_cmd", {
+        repoPath,
+        files,
+        skillPaths: loadEnabledSkillPaths(),
+        config: freshConfig,
+        progress: progressChannel,
+      });
+      setReviewOutput(report);
+    } catch (e) {
+      setReviewOutput(null);
+      onError(String(e));
+    } finally {
+      reviewProgress.stop();
+      setReviewingAi(false);
+    }
+  };
+  const toggleFileViewMode = () => {
+    setFileViewMode((prev) => {
+      const next: FileViewMode = prev === "tree" ? "flat" : "tree";
+      saveFileViewMode(next);
+      return next;
+    });
+  };
   const [subTab, setSubTab] = useState<"changes" | "stash">("changes");
 
   // Working changes state
@@ -57,7 +210,6 @@ export function CommitView({
   const [message, setMessage] = useState("");
   const [amend, setAmend] = useState(false);
   const [submitting, setSubmitting] = useState<"commit" | "push" | null>(null);
-  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
 
   // Stash state
   const [stashes, setStashes] = useState<StashEntry[]>([]);
@@ -247,7 +399,6 @@ export function CommitView({
   };
 
   const handleDiscard = async (entry: WorkingChangeEntry) => {
-    setConfirmDiscardPath(null);
     try {
       const repo = await invoke<RepoInfo>("discard_file_cmd", {
         repoPath,
@@ -267,7 +418,7 @@ export function CommitView({
 
   return (
     <div className="commit-workspace">
-      <div className="commit-left-column">
+      <div className="commit-left-column" style={{ width: `${leftWidth}px` }}>
         {/* JetBrains-style Commit | Stash sub-tab header */}
         <div className="commit-subtabs">
           <button
@@ -297,14 +448,23 @@ export function CommitView({
                 />
                 <span>{t("commit.selectAll")}</span>
               </label>
-              <button
-                className="icon-btn"
-                onClick={loadChanges}
-                disabled={loadingList}
-                title={t("commit.refresh")}
-              >
-                <RefreshCw size={12} className={loadingList ? "spin" : ""} />
-              </button>
+              <div className="inline-btns">
+                <button
+                  className="icon-btn"
+                  onClick={toggleFileViewMode}
+                  title={fileViewMode === "tree" ? t("files.viewFlat") : t("files.viewTree")}
+                >
+                  {fileViewMode === "tree" ? <List size={12} /> : <FolderTree size={12} />}
+                </button>
+                <button
+                  className="icon-btn"
+                  onClick={loadChanges}
+                  disabled={loadingList}
+                  title={t("commit.refresh")}
+                >
+                  <RefreshCw size={12} className={loadingList ? "spin" : ""} />
+                </button>
+              </div>
             </div>
 
             <div className="commit-file-list">
@@ -313,58 +473,21 @@ export function CommitView({
               ) : changes.length === 0 ? (
                 <div className="empty-state small">{t("commit.clean")}</div>
               ) : (
-                changes.map((c) => {
-                  const isSelected = selectedFile?.path === c.path;
-                  const isChecked = checkedPaths.has(c.path);
-                  const isConfirming = confirmDiscardPath === c.path;
-                  return (
-                    <div
-                      key={c.path}
-                      className={`commit-file-row ${isSelected ? "active" : ""}`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        onChange={() => togglePath(c.path)}
-                        onClick={(e) => e.stopPropagation()}
-                      />
-                      <button
-                        className="commit-file-main"
-                        onClick={() => setSelectedFile(c)}
-                        title={c.path}
-                      >
-                        <span className={`file-status status-${c.status}`}>{c.status}</span>
-                        <FileCode2 size={12} className="muted-icon" />
-                        <span className="conflict-path">{c.path}</span>
-                      </button>
-
-                      {isConfirming ? (
-                        <div className="discard-confirm">
-                          <button
-                            className="btn-tiny btn-tiny-danger"
-                            onClick={() => handleDiscard(c)}
-                          >
-                            {t("commit.discardOk")}
-                          </button>
-                          <button
-                            className="btn-tiny"
-                            onClick={() => setConfirmDiscardPath(null)}
-                          >
-                            {t("commit.discardCancel")}
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          className="icon-btn discard-btn"
-                          onClick={() => setConfirmDiscardPath(c.path)}
-                          title={t("commit.discardHint")}
-                        >
-                          <RotateCcw size={12} />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })
+                <FileChangeList
+                  items={changes}
+                  mode={fileViewMode}
+                  selectedPath={selectedFile?.path ?? null}
+                  onSelect={(item) => setSelectedFile(item)}
+                  onShowHistory={(p) => setHistoryFile(p)}
+                  checkedPaths={checkedPaths}
+                  onToggleCheck={togglePath}
+                  onDiscard={(item) => {
+                    if (window.confirm(`${t("commit.discardHint")}: ${item.path}?`)) {
+                      void handleDiscard(item);
+                    }
+                  }}
+                  disabled={disabled}
+                />
               )}
             </div>
 
@@ -390,6 +513,123 @@ export function CommitView({
                   <Archive size={11} /> {t("commit.stashBtn")}
                 </button>
               </div>
+              <div className="commit-ai-bar">
+                <button
+                  className="btn btn-sm btn-ai"
+                  disabled={selectedCount === 0 || generatingAi || submitting !== null || disabled}
+                  onClick={() => void handleGenerateAiCommit()}
+                  title={t("ai.generateHint")}
+                >
+                  {generatingAi ? (
+                    <RefreshCw size={12} className="spin" />
+                  ) : (
+                    <Sparkles size={12} />
+                  )}
+                  <span>{generatingAi ? t("ai.generating") : t("ai.generateBtn")}</span>
+                </button>
+
+                <button
+                  className="btn btn-sm"
+                  disabled={selectedCount === 0 || reviewingAi || submitting !== null || disabled}
+                  onClick={() => void handleAiReview()}
+                  title={t("ai.reviewTitle")}
+                >
+                  {reviewingAi ? (
+                    <RefreshCw size={12} className="spin" />
+                  ) : (
+                    <ShieldCheck size={12} />
+                  )}
+                  <span>{reviewingAi ? t("ai.reviewing") : t("ai.reviewBtn")}</span>
+                </button>
+
+                <button
+                  className="icon-btn"
+                  onClick={() => setSkillRunnerPath(null)}
+                  title={t("skills.title")}
+                >
+                  <Zap size={13} />
+                </button>
+
+                <div className="tpl-dropdown-wrap" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    className={`btn btn-sm ${activeTemplate ? "btn-tpl-active" : ""}`}
+                    onClick={() => setTplMenuOpen((v) => !v)}
+                    title={
+                      activeTemplate
+                        ? `${activeTemplate.name} · ${t("tpl.activeForAi")}`
+                        : t("tpl.btnHint")
+                    }
+                  >
+                    <FileText size={11} />
+                    <span className="tpl-btn-label">
+                      {activeTemplate ? activeTemplate.name : t("tpl.btn")}
+                    </span>
+                    <ChevronDown size={11} />
+                  </button>
+                  {tplMenuOpen && (
+                    <div className="tpl-dropdown-menu">
+                      <button
+                        className={`context-menu-item ${!activeTemplate ? "autofetch-active" : ""}`}
+                        onClick={() => handleApplyTemplate(null)}
+                      >
+                        <Check
+                          size={11}
+                          className={!activeTemplate ? "icon-accent" : "icon-placeholder"}
+                        />
+                        <span>{t("tpl.none")}</span>
+                      </button>
+                      {templates.map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          className={`context-menu-item ${
+                            activeTemplateId === tpl.id ? "autofetch-active" : ""
+                          }`}
+                          onClick={() => handleApplyTemplate(tpl)}
+                        >
+                          <Check
+                            size={11}
+                            className={
+                              activeTemplateId === tpl.id ? "icon-accent" : "icon-placeholder"
+                            }
+                          />
+                          <span>{tpl.name}</span>
+                        </button>
+                      ))}
+                      <div className="context-menu-sep" />
+                      <button
+                        className="context-menu-item"
+                        onClick={() => {
+                          setTplMenuOpen(false);
+                          setAiModalTab("templates");
+                        }}
+                      >
+                        <Settings size={11} />
+                        <span>{t("tpl.manage")}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  className="icon-btn"
+                  onClick={() => setAiModalTab("ai")}
+                  title={t("ai.settingsBtn")}
+                >
+                  <Settings size={13} />
+                </button>
+              </div>
+              <AiProgressPanel
+                progress={commitProgress.progress}
+                label={t("ai.generating")}
+                className="ai-progress-block"
+              />
+              {reviewingAi && reviewOutput === null && (
+                <AiProgressPanel
+                  progress={reviewProgress.progress}
+                  label={t("ai.reviewing")}
+                  className="ai-progress-block"
+                />
+              )}
               <textarea
                 className="commit-textarea"
                 rows={4}
@@ -499,13 +739,91 @@ export function CommitView({
         )}
       </div>
 
+      <ResizeHandle
+        direction="horizontal"
+        onDragDelta={(delta) => setLeftWidth((w) => w + delta)}
+        onDoubleClick={() => setLeftWidth(290)}
+        title={t("layout.dragResize")}
+      />
+
       <div className="commit-right-diff">
         <DiffViewer
           diff={diffData}
           loading={loadingDiff}
+          repoPath={repoPath}
+          onRevertHunk={
+            selectedFile && !disabled
+              ? async (change: DiffChange) => {
+                  try {
+                    const updatedDiff = await invoke<TwoWayDiffData>(
+                      "revert_working_hunk_cmd",
+                      {
+                        repoPath,
+                        filePath: selectedFile.path,
+                        leftStart: change.leftStart,
+                        leftEnd: change.leftEnd,
+                        rightStart: change.rightStart,
+                        rightEnd: change.rightEnd,
+                      }
+                    );
+                    setDiffData(updatedDiff);
+                    const nextRepo = await invoke<RepoInfo>("refresh_repo", { repoPath });
+                    onRepoUpdated(nextRepo);
+                    await loadChanges();
+                  } catch (e) {
+                    onError(String(e));
+                  }
+                }
+              : undefined
+          }
           emptyText={changes.length === 0 ? t("commit.clean") : t("commit.selectFile")}
         />
       </div>
+
+      {historyFile && (
+        <FileHistoryModal
+          repoPath={repoPath}
+          filePath={historyFile}
+          onClose={() => setHistoryFile(null)}
+        />
+      )}
+
+      {aiModalTab && (
+        <AiSettingsModal
+          initialTab={aiModalTab}
+          repoPath={repoPath}
+          config={aiConfig}
+          templates={templates}
+          activeTemplateId={activeTemplateId}
+          onSaveConfig={handleSaveAiConfig}
+          onSaveTemplates={handleSaveTemplates}
+          onApplyTemplate={(tpl) => handleApplyTemplate(tpl)}
+          onRunSkill={(p) => setSkillRunnerPath(p)}
+          onClose={() => setAiModalTab(null)}
+        />
+      )}
+
+      {reviewOutput !== null && (
+        <AiOutputModal
+          title={t("ai.reviewTitle")}
+          content={reviewOutput}
+          loading={reviewingAi}
+          progress={reviewProgress.progress}
+          loadingLabel={t("ai.reviewing")}
+          onClose={() => setReviewOutput(null)}
+        />
+      )}
+
+      {skillRunnerPath !== undefined && (
+        <SkillRunnerModal
+          repoPath={repoPath}
+          selectedFiles={Array.from(checkedPaths)}
+          initialSkillPath={skillRunnerPath}
+          onApplyCommitMessage={(msg) => setMessage(msg)}
+          onOpenAiSettings={() => setAiModalTab("ai")}
+          onClose={() => setSkillRunnerPath(undefined)}
+        />
+      )}
 
       {/* Stash Save Modal */}
       {stashModal && (

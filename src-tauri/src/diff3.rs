@@ -55,6 +55,16 @@ pub struct InlineSpan {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DiffChange {
+    pub left_start: usize,
+    pub left_end: usize,
+    pub right_start: usize,
+    pub right_end: usize,
+    pub kind: String, // "added" | "deleted" | "modified"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TwoWayDiffData {
     pub file_path: String,
     pub left_label: String,
@@ -65,6 +75,37 @@ pub struct TwoWayDiffData {
     pub right_ranges: Vec<DiffRange>,
     pub left_inline: Vec<InlineSpan>,
     pub right_inline: Vec<InlineSpan>,
+    pub changes: Vec<DiffChange>,
+    pub is_binary: bool,
+    pub is_image: bool,
+    pub left_image_data_url: Option<String>,
+    pub right_image_data_url: Option<String>,
+}
+
+pub fn compute_binary_diff(
+    file_path: String,
+    left_label: String,
+    right_label: String,
+    is_image: bool,
+    left_image_data_url: Option<String>,
+    right_image_data_url: Option<String>,
+) -> TwoWayDiffData {
+    TwoWayDiffData {
+        file_path,
+        left_label,
+        right_label,
+        left_content: String::new(),
+        right_content: String::new(),
+        left_ranges: Vec::new(),
+        right_ranges: Vec::new(),
+        left_inline: Vec::new(),
+        right_inline: Vec::new(),
+        changes: Vec::new(),
+        is_binary: true,
+        is_image,
+        left_image_data_url,
+        right_image_data_url,
+    }
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -86,6 +127,7 @@ pub fn compute_two_way_diff(
     let mut right_ranges = Vec::new();
     let mut left_inline = Vec::new();
     let mut right_inline = Vec::new();
+    let mut changes = Vec::new();
 
     for op in diff.ops() {
         match *op {
@@ -93,22 +135,36 @@ pub fn compute_two_way_diff(
             DiffOp::Delete {
                 old_index,
                 old_len,
-                ..
+                new_index,
             } => {
                 left_ranges.push(DiffRange {
                     start_line: old_index,
                     end_line: old_index + old_len,
                     kind: "deleted".to_string(),
                 });
+                changes.push(DiffChange {
+                    left_start: old_index,
+                    left_end: old_index + old_len,
+                    right_start: new_index,
+                    right_end: new_index,
+                    kind: "deleted".to_string(),
+                });
             }
             DiffOp::Insert {
+                old_index,
                 new_index,
                 new_len,
-                ..
             } => {
                 right_ranges.push(DiffRange {
                     start_line: new_index,
                     end_line: new_index + new_len,
+                    kind: "added".to_string(),
+                });
+                changes.push(DiffChange {
+                    left_start: old_index,
+                    left_end: old_index,
+                    right_start: new_index,
+                    right_end: new_index + new_len,
                     kind: "added".to_string(),
                 });
             }
@@ -126,6 +182,13 @@ pub fn compute_two_way_diff(
                 right_ranges.push(DiffRange {
                     start_line: new_index,
                     end_line: new_index + new_len,
+                    kind: "modified".to_string(),
+                });
+                changes.push(DiffChange {
+                    left_start: old_index,
+                    left_end: old_index + old_len,
+                    right_start: new_index,
+                    right_end: new_index + new_len,
                     kind: "modified".to_string(),
                 });
 
@@ -186,6 +249,11 @@ pub fn compute_two_way_diff(
         right_ranges,
         left_inline,
         right_inline,
+        changes,
+        is_binary: false,
+        is_image: false,
+        left_image_data_url: None,
+        right_image_data_url: None,
     }
 }
 

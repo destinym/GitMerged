@@ -3,13 +3,34 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   GitCompareArrows,
   GitMerge,
-  FileCode2,
   ArrowDownLeft,
   ArrowUpRight,
   RefreshCw,
+  FolderTree,
+  List,
+  Sparkles,
+  Zap,
+  ExternalLink,
 } from "lucide-react";
 import type { BranchCompareData, ChangedFile, TwoWayDiffData } from "../types";
 import { DiffViewer } from "./DiffViewer";
+import { AiProgressPanel } from "./AiProgressPanel";
+import { useAiProgress } from "../hooks/useAiProgress";
+import {
+  FileChangeList,
+  loadFileViewMode,
+  saveFileViewMode,
+  type FileViewMode,
+} from "./FileChangeList";
+import { FileHistoryModal } from "./FileHistoryModal";
+import {
+  isAiConfigured,
+  loadAiConfig,
+  loadEnabledSkillPaths,
+  loadPrTemplate,
+} from "./AiSettingsModal";
+import { AiOutputModal, SkillRunnerModal } from "./SkillRunnerModal";
+import { ResizeHandle, usePersistedSize } from "./ResizeHandle";
 import { useI18n } from "../i18n";
 
 interface BranchCompareViewProps {
@@ -30,6 +51,70 @@ export function BranchCompareView({
   onMerge,
 }: BranchCompareViewProps) {
   const { t } = useI18n();
+  const [filesWidth, setFilesWidth] = usePersistedSize(
+    "gitmerged.layout.compareFilesWidth",
+    260,
+    180,
+    520
+  );
+  const [fileViewMode, setFileViewMode] = useState<FileViewMode>(loadFileViewMode);
+  const [historyFile, setHistoryFile] = useState<string | null>(null);
+  const [generatingPr, setGeneratingPr] = useState(false);
+  const [prOutput, setPrOutput] = useState<string | null>(null);
+  const [skillModalOpen, setSkillModalOpen] = useState(false);
+  const aiProgress = useAiProgress();
+
+  const handleGeneratePr = async () => {
+    if (generatingPr) return;
+    const cfg = loadAiConfig();
+    if (!isAiConfigured(cfg)) {
+      setError(t("ai.notConfigured"));
+      return;
+    }
+    setError(null);
+    setGeneratingPr(true);
+    setPrOutput("");
+    const progressChannel = aiProgress.start();
+    try {
+      const prTpl = loadPrTemplate().trim();
+      const md = await invoke<string>("ai_generate_pr_cmd", {
+        repoPath,
+        targetBranch,
+        prTemplate: prTpl ? prTpl : null,
+        skillPaths: loadEnabledSkillPaths(),
+        config: cfg,
+        progress: progressChannel,
+      });
+      setPrOutput(md);
+    } catch (e) {
+      setPrOutput(null);
+      setError(String(e));
+    } finally {
+      aiProgress.stop();
+      setGeneratingPr(false);
+    }
+  };
+
+  const handleOpenCreatePr = async (prTitle?: string, prBody?: string) => {
+    setError(null);
+    try {
+      await invoke<string>("open_create_pr_cmd", {
+        repoPath,
+        targetBranch,
+        title: prTitle ?? null,
+        body: prBody ?? null,
+      });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+  const toggleFileViewMode = () => {
+    setFileViewMode((prev) => {
+      const next: FileViewMode = prev === "tree" ? "flat" : "tree";
+      saveFileViewMode(next);
+      return next;
+    });
+  };
   const [compareData, setCompareData] = useState<BranchCompareData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -115,6 +200,29 @@ export function BranchCompareView({
           )}
         </div>
         <div className="toolbar-actions">
+          <button
+            className="btn btn-sm btn-ai"
+            onClick={() => void handleGeneratePr()}
+            disabled={generatingPr || loading}
+          >
+            {generatingPr ? <RefreshCw size={12} className="spin" /> : <Sparkles size={12} />}
+            {generatingPr ? t("ai.prGenerating") : t("ai.prBtn")}
+          </button>
+          <button
+            className="btn btn-sm"
+            onClick={() => void handleOpenCreatePr()}
+            disabled={loading}
+            title={t("ai.openCreatePr")}
+          >
+            <ExternalLink size={12} /> {t("ai.createPrBtn")}
+          </button>
+          <button
+            className="btn btn-sm"
+            onClick={() => setSkillModalOpen(true)}
+            title={t("skills.title")}
+          >
+            <Zap size={12} /> {t("skills.btn")}
+          </button>
           <button className="btn btn-sm" onClick={loadCompare} disabled={loading}>
             <RefreshCw size={12} /> {t("compare.refresh")}
           </button>
@@ -135,6 +243,14 @@ export function BranchCompareView({
           </button>
         </div>
       </div>
+
+      {generatingPr && prOutput === null && (
+        <AiProgressPanel
+          progress={aiProgress.progress}
+          label={t("ai.prGenerating")}
+          className="ai-progress-banner"
+        />
+      )}
 
       {error && <div className="inline-error">{error}</div>}
 
@@ -168,35 +284,45 @@ export function BranchCompareView({
         <div className="empty-state">{t("compare.loading")}</div>
       ) : tab === "files" ? (
         <div className="compare-files-split">
-          <div className="changed-files-column">
-            <div className="pane-header">
-              {t("compare.filesDiffering", { count: compareData?.changedFiles.length ?? 0 })}
+          <div className="changed-files-column" style={{ width: `${filesWidth}px` }}>
+            <div className="pane-header pane-header-row">
+              <span>
+                {t("compare.filesDiffering", { count: compareData?.changedFiles.length ?? 0 })}
+              </span>
+              <button
+                className="icon-btn"
+                onClick={toggleFileViewMode}
+                title={fileViewMode === "tree" ? t("files.viewFlat") : t("files.viewTree")}
+              >
+                {fileViewMode === "tree" ? <List size={12} /> : <FolderTree size={12} />}
+              </button>
             </div>
             <div className="file-list-scroll">
               {compareData && compareData.changedFiles.length === 0 ? (
                 <div className="empty-hint">{t("compare.noFileDiff")}</div>
               ) : (
-                compareData?.changedFiles.map((f) => (
-                  <button
-                    key={`${f.status}:${f.path}`}
-                    className={`changed-file-item ${
-                      selectedFile?.path === f.path ? "active" : ""
-                    }`}
-                    onClick={() => setSelectedFile(f)}
-                    title={f.path}
-                  >
-                    <span className={`file-status status-${f.status}`}>{f.status}</span>
-                    <FileCode2 size={12} className="muted-icon" />
-                    <span className="conflict-path">{f.path}</span>
-                  </button>
-                ))
+                <FileChangeList
+                  items={compareData?.changedFiles ?? []}
+                  mode={fileViewMode}
+                  selectedPath={selectedFile?.path ?? null}
+                  onSelect={(f) => setSelectedFile(f)}
+                  onShowHistory={(p) => setHistoryFile(p)}
+                />
               )}
             </div>
           </div>
+          <ResizeHandle
+            direction="horizontal"
+            onDragDelta={(delta) => setFilesWidth((w) => w + delta)}
+            onDoubleClick={() => setFilesWidth(260)}
+            title={t("layout.dragResize")}
+          />
           <div className="commit-diff-column">
             <DiffViewer
               diff={diffData}
               loading={loadingDiff}
+              repoPath={repoPath}
+              blameRev={targetBranch}
               emptyText={t("compare.selectFile")}
             />
           </div>
@@ -228,6 +354,33 @@ export function BranchCompareView({
             ))
           )}
         </div>
+      )}
+
+      {historyFile && (
+        <FileHistoryModal
+          repoPath={repoPath}
+          filePath={historyFile}
+          onClose={() => setHistoryFile(null)}
+        />
+      )}
+
+      {prOutput !== null && (
+        <AiOutputModal
+          title={t("ai.prTitle")}
+          content={prOutput}
+          loading={generatingPr}
+          progress={aiProgress.progress}
+          loadingLabel={t("ai.prGenerating")}
+          onCreatePr={(prTitle, prBody) => void handleOpenCreatePr(prTitle, prBody)}
+          onClose={() => setPrOutput(null)}
+        />
+      )}
+
+      {skillModalOpen && (
+        <SkillRunnerModal
+          repoPath={repoPath}
+          onClose={() => setSkillModalOpen(false)}
+        />
       )}
     </div>
   );

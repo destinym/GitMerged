@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   FolderOpen,
@@ -16,7 +17,6 @@ import {
   XCircle,
   Search,
   Copy,
-  Languages,
   FileDiff,
   ChevronDown,
   Check,
@@ -24,6 +24,11 @@ import {
   Plus,
   Pencil,
   Trash2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  FolderGit2,
+  Settings,
+  Zap,
 } from "lucide-react";
 import type {
   BranchEntry,
@@ -38,12 +43,26 @@ import { BranchCompareView } from "./components/BranchCompareView";
 import { BranchTree } from "./components/BranchTree";
 import { CommitView } from "./components/CommitView";
 import { StashTagsPanel } from "./components/StashTagsPanel";
+import { WorktreesPanel } from "./components/WorktreesPanel";
+import { SkillRunnerModal } from "./components/SkillRunnerModal";
+import {
+  AiSettingsModal,
+  loadActiveTemplateId,
+  loadAiConfig,
+  loadCommitTemplates,
+  saveActiveTemplateId,
+  saveAiConfig,
+  saveCommitTemplates,
+} from "./components/AiSettingsModal";
+import { ResizeHandle, usePersistedSize } from "./components/ResizeHandle";
 import { useI18n } from "./i18n";
 
 type ActiveTab = "log" | "commit" | "compare" | "merge";
 
 const LAST_REPO_KEY = "gitmerged.lastRepoPath";
 const RECENT_REPOS_KEY = "gitmerged.recentRepos";
+const OPEN_TABS_KEY = "gitmerged.openRepoTabs";
+const THEME_KEY = "gitmerged.theme";
 const AUTO_FETCH_MINUTES_KEY = "gitmerged.autoFetchMinutes";
 const MAX_RECENT_REPOS = 12;
 const AUTO_FETCH_OPTIONS = [0, 1, 3, 5, 10] as const;
@@ -131,9 +150,44 @@ function saveRecentRepos(paths: string[]) {
 }
 
 export function App() {
-  const { locale, toggleLocale, t } = useI18n();
+  const { setLocale, t } = useI18n();
   const [repo, setRepo] = useState<RepoInfo | null>(null);
   const [recentRepos, setRecentRepos] = useState<string[]>(loadRecentRepos);
+  const [openRepoTabs, setOpenRepoTabs] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(OPEN_TABS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    try {
+      return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(
+    () => setTheme((prev) => (prev === "dark" ? "light" : "dark")),
+    []
+  );
   const [repoMenuOpen, setRepoMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>("log");
   const [compareBranch, setCompareBranch] = useState<string | null>(null);
@@ -141,10 +195,70 @@ export function App() {
   const [mergeData, setMergeData] = useState<ThreeWayMergeData | null>(null);
 
   const [branchQuery, setBranchQuery] = useState("");
+  const [sidebarWidth, setSidebarWidth] = usePersistedSize(
+    "gitmerged.layout.sidebarWidth",
+    256,
+    180,
+    460
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("gitmerged.layout.sidebarCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("gitmerged.layout.sidebarCollapsed", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  // Listen to native OS menu bar events (Language, Theme, Toggle Sidebar)
+  useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    void Promise.all([
+      listen<string>("menu:set-locale", (event) => {
+        if (event.payload === "zh-CN" || event.payload === "en") {
+          setLocale(event.payload);
+        }
+      }),
+      listen("menu:toggle-theme", () => {
+        toggleTheme();
+      }),
+      listen("menu:toggle-sidebar", () => {
+        toggleSidebar();
+      }),
+      listen("menu:open-settings", () => {
+        setGlobalAiSettingsOpen(true);
+      }),
+    ]).then((fns) => {
+      if (!active) {
+        fns.forEach((fn) => fn());
+      } else {
+        unlisteners.push(...fns);
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [setLocale, toggleTheme, toggleSidebar]);
   const [fetching, setFetching] = useState(false);
   const [autoFetching, setAutoFetching] = useState(false);
   const [autoFetchMinutes, setAutoFetchMinutes] = useState<AutoFetchMinutes>(loadAutoFetchMinutes);
   const [autoFetchMenuOpen, setAutoFetchMenuOpen] = useState(false);
+  const [skillModalOpen, setSkillModalOpen] = useState(false);
+  const [globalAiSettingsOpen, setGlobalAiSettingsOpen] = useState(false);
   const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(null);
   const [pullingTarget, setPullingTarget] = useState<string | null>(null);
   const [pushing, setPushing] = useState(false);
@@ -299,6 +413,39 @@ export function App() {
       saveRecentRepos(next);
       return next;
     });
+    setOpenRepoTabs((prev) => {
+      const next = prev.includes(repoPath) ? prev : [...prev, repoPath];
+      try {
+        localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const closeRepoTab = (tabPath: string) => {
+    setOpenRepoTabs((prev) => {
+      const next = prev.filter((p) => p !== tabPath);
+      try {
+        localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      if (repo?.path === tabPath) {
+        if (next.length > 0) {
+          void openRepoByPath(next[next.length - 1], true);
+        } else {
+          setRepo(null);
+          try {
+            localStorage.removeItem(LAST_REPO_KEY);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return next;
+    });
   };
 
   const removeRecentRepo = (repoPath: string) => {
@@ -431,15 +578,20 @@ export function App() {
     }
   };
 
-  const handlePushBranch = async () => {
+  const handlePushBranch = async (forceWithLease = false) => {
     if (!repo) return;
-    console.info("[GitMerged] push start:", repo.path);
+    if (forceWithLease) {
+      const ok = window.confirm(t("push.forceConfirm", { branch: repo.branch }));
+      if (!ok) return;
+    }
+    console.info("[GitMerged] push start:", repo.path, "forceWithLease=", forceWithLease);
     setError(null);
     setNotice(null);
     setPushing(true);
     try {
       const result = await invoke<CommitResult>("push_branch_cmd", {
         repoPath: repo.path,
+        forceWithLease,
       });
       console.info("[GitMerged] push result:", result.message);
       setRepo(result.repo);
@@ -627,7 +779,10 @@ export function App() {
       if (isInput) return;
 
       const key = e.key.toLowerCase();
-      if (key === "k" && e.shiftKey) {
+      if (key === "b" && !e.shiftKey) {
+        e.preventDefault();
+        toggleSidebar();
+      } else if (key === "k" && e.shiftKey) {
         e.preventDefault();
         if (!pushing && !repo.isMerging && !repo.isRebasing) void handlePushBranch();
       } else if (key === "k") {
@@ -779,7 +934,9 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
+      {!sidebarCollapsed && (
+        <>
+          <aside className="sidebar" style={{ width: `${sidebarWidth}px` }}>
         <div className="brand">
           <div className="brand-left">
             <svg
@@ -802,6 +959,13 @@ export function App() {
             </svg>
             <span className="brand-name">GitMerged</span>
           </div>
+          <button
+            className="icon-btn has-tooltip tooltip-right"
+            onClick={toggleSidebar}
+            data-tooltip={t("layout.toggleSidebar")}
+          >
+            <PanelLeftClose size={15} />
+          </button>
         </div>
 
         <div className="sidebar-actions">
@@ -853,7 +1017,7 @@ export function App() {
                   </button>
                   <button
                     className={`icon-btn has-tooltip ${repo.aheadCount > 0 ? "icon-btn-ahead" : ""}`}
-                    onClick={handlePushBranch}
+                    onClick={(e) => void handlePushBranch(e.shiftKey)}
                     disabled={pushing || pullingTarget !== null || repo.isMerging}
                     data-tooltip={
                       repo.aheadCount > 0
@@ -1063,12 +1227,77 @@ export function App() {
                 }}
                 onError={(err) => setError(err)}
               />
+              <WorktreesPanel
+                repoPath={repo.path}
+                refreshToken={refreshToken}
+                onOpenWorktree={(p) => void openRepoByPath(p)}
+              />
             </div>
           </div>
         )}
       </aside>
+          <ResizeHandle
+            direction="horizontal"
+            onDragDelta={(delta) => setSidebarWidth((w) => w + delta)}
+            onDoubleClick={() => setSidebarWidth(256)}
+            title={t("layout.dragResize")}
+          />
+        </>
+      )}
 
       <main className="main-area">
+        {openRepoTabs.length > 0 && (
+          <div className="repo-tabs-bar">
+            {sidebarCollapsed && (
+              <button
+                className="icon-btn repo-tab-sidebar-btn has-tooltip"
+                onClick={toggleSidebar}
+                data-tooltip={t("layout.toggleSidebar")}
+              >
+                <PanelLeftOpen size={15} />
+              </button>
+            )}
+            <div className="repo-tabs-scroll">
+              {openRepoTabs.map((tabPath) => {
+                const isActive = repo?.path === tabPath;
+                const name = tabPath.split("/").pop() || tabPath;
+                return (
+                  <div
+                    key={tabPath}
+                    className={`repo-tab-item ${isActive ? "active" : ""}`}
+                    onClick={() => {
+                      if (!isActive) void openRepoByPath(tabPath);
+                    }}
+                    title={tabPath}
+                  >
+                    <FolderGit2 size={12} className="repo-tab-icon" />
+                    <span className="repo-tab-name">{name}</span>
+                    {isActive && repo && (
+                      <span className="repo-tab-branch">{repo.branch}</span>
+                    )}
+                    <button
+                      className="repo-tab-close"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeRepoTab(tabPath);
+                      }}
+                      title={t("tabs.closeRepo")}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            <button
+              className="icon-btn repo-tab-add"
+              onClick={handleOpenRepo}
+              title={t("tabs.openRepo")}
+            >
+              <Plus size={13} />
+            </button>
+          </div>
+        )}
         {(activeBusyText || notice || error) && (
           <div className="toast-stack">
             {activeBusyText && (
@@ -1099,17 +1328,6 @@ export function App() {
         )}
         {!repo ? (
           <>
-            <div className="top-tabs">
-              <div className="top-tabs-spacer" />
-              <button
-                className="lang-btn has-tooltip tooltip-right"
-                onClick={toggleLocale}
-                data-tooltip={t("tooltip.switchLang")}
-              >
-                <Languages size={12} />
-                <span>{locale === "zh-CN" ? "中文" : "EN"}</span>
-              </button>
-            </div>
             <div className="welcome-screen">
               <h1>GitMerged</h1>
               <p>{t("app.tagline")}</p>
@@ -1141,6 +1359,15 @@ export function App() {
         ) : (
           <>
             <div className="top-tabs">
+              {sidebarCollapsed && openRepoTabs.length === 0 && (
+                <button
+                  className="icon-btn sidebar-toggle-btn has-tooltip"
+                  onClick={toggleSidebar}
+                  data-tooltip={t("layout.toggleSidebar")}
+                >
+                  <PanelLeftOpen size={15} />
+                </button>
+              )}
               <button
                 className={`top-tab ${activeTab === "log" ? "active" : ""}`}
                 onClick={() => setActiveTab("log")}
@@ -1174,6 +1401,24 @@ export function App() {
                 </button>
               )}
               <div className="top-tabs-spacer" />
+              <button
+                className="lang-btn has-tooltip tooltip-right"
+                onClick={() => setGlobalAiSettingsOpen(true)}
+                data-tooltip={t("ai.settingsBtn")}
+                style={{ marginRight: "6px" }}
+              >
+                <Settings size={12} />
+                <span>AI</span>
+              </button>
+              <button
+                className="lang-btn has-tooltip tooltip-right"
+                onClick={() => setSkillModalOpen(true)}
+                data-tooltip={t("skills.title")}
+                style={{ marginRight: "6px" }}
+              >
+                <Zap size={12} />
+                <span>{t("skills.btn")}</span>
+              </button>
               <div className="autofetch-wrap" onClick={(e) => e.stopPropagation()}>
                 <button
                   className={`lang-btn autofetch-btn has-tooltip tooltip-right ${
@@ -1245,14 +1490,6 @@ export function App() {
                   </div>
                 )}
               </div>
-              <button
-                className="lang-btn has-tooltip tooltip-right"
-                onClick={toggleLocale}
-                data-tooltip={t("tooltip.switchLang")}
-              >
-                <Languages size={12} />
-                <span>{locale === "zh-CN" ? "中文" : "EN"}</span>
-              </button>
             </div>
 
             <div className="tab-body">
@@ -1364,17 +1601,30 @@ export function App() {
           )}
 
           {contextMenu.branch.isCurrent && (
-            <button
-              className="context-menu-item primary"
-              disabled={repo.isMerging || pushing}
-              onClick={() => {
-                setContextMenu(null);
-                void handlePushBranch();
-              }}
-            >
-              <ArrowUpRight size={13} />
-              <span>{t("menu.pushCurrent", { branch: contextMenu.branch.name })}</span>
-            </button>
+            <>
+              <button
+                className="context-menu-item primary"
+                disabled={repo.isMerging || pushing}
+                onClick={() => {
+                  setContextMenu(null);
+                  void handlePushBranch(false);
+                }}
+              >
+                <ArrowUpRight size={13} />
+                <span>{t("menu.pushCurrent", { branch: contextMenu.branch.name })}</span>
+              </button>
+              <button
+                className="context-menu-item danger"
+                disabled={repo.isMerging || pushing}
+                onClick={() => {
+                  setContextMenu(null);
+                  void handlePushBranch(true);
+                }}
+              >
+                <ArrowUpRight size={13} />
+                <span>{t("push.forceWithLease")}</span>
+              </button>
+            </>
           )}
 
           {!contextMenu.branch.isCurrent && (
@@ -1609,6 +1859,35 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {repo && skillModalOpen && (
+        <SkillRunnerModal
+          repoPath={repo.path}
+          onOpenAiSettings={() => {
+            setSkillModalOpen(false);
+            setGlobalAiSettingsOpen(true);
+          }}
+          onClose={() => setSkillModalOpen(false)}
+        />
+      )}
+
+      {globalAiSettingsOpen && (
+        <AiSettingsModal
+          initialTab="ai"
+          repoPath={repo?.path}
+          config={loadAiConfig()}
+          templates={loadCommitTemplates()}
+          activeTemplateId={loadActiveTemplateId()}
+          onSaveConfig={(cfg) => saveAiConfig(cfg)}
+          onSaveTemplates={(list) => saveCommitTemplates(list)}
+          onApplyTemplate={(tpl) => saveActiveTemplateId(tpl.id)}
+          onRunSkill={() => {
+            setGlobalAiSettingsOpen(false);
+            setSkillModalOpen(true);
+          }}
+          onClose={() => setGlobalAiSettingsOpen(false)}
+        />
       )}
     </div>
   );

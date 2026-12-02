@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import {
   Wand2,
   ChevronLeft,
@@ -8,9 +9,14 @@ import {
   ArrowRight,
   ArrowLeft,
   GitMerge,
+  Sparkles,
+  RefreshCw,
 } from "lucide-react";
-import type { HunkChoice, MergeHunk, ThreeWayMergeData } from "../types";
+import type { AiConflictResolution, HunkChoice, MergeHunk, ThreeWayMergeData } from "../types";
 import { CodePane, type LineHighlight } from "./CodePane";
+import { AiProgressPanel } from "./AiProgressPanel";
+import { useAiProgress } from "../hooks/useAiProgress";
+import { isAiConfigured, loadAiConfig } from "./AiSettingsModal";
 import { useI18n } from "../i18n";
 
 interface MergeWorkspaceProps {
@@ -21,7 +27,8 @@ interface MergeWorkspaceProps {
 function buildResultFromChoices(
   base: string,
   hunks: MergeHunk[],
-  choices: Record<number, HunkChoice>
+  choices: Record<number, HunkChoice>,
+  aiTexts: Record<number, string>
 ): { text: string; resultRanges: Map<number, { start: number; end: number }> } {
   const baseLines = base.length === 0 ? [] : base.split("\n");
   const outLines: string[] = [];
@@ -38,24 +45,28 @@ function buildResultFromChoices(
     const startLine = outLines.length;
 
     let replacement: string;
-    switch (choice) {
-      case "ours":
-        replacement = h.oursText;
-        break;
-      case "theirs":
-        replacement = h.theirsText;
-        break;
-      case "bothOursFirst":
-        replacement = [h.oursText, h.theirsText].filter(Boolean).join("\n");
-        break;
-      case "bothTheirsFirst":
-        replacement = [h.theirsText, h.oursText].filter(Boolean).join("\n");
-        break;
-      case "base":
-      case "unresolved":
-      default:
-        replacement = h.baseText;
-        break;
+    if (h.id in aiTexts && choice === "ours") {
+      replacement = aiTexts[h.id];
+    } else {
+      switch (choice) {
+        case "ours":
+          replacement = h.oursText;
+          break;
+        case "theirs":
+          replacement = h.theirsText;
+          break;
+        case "bothOursFirst":
+          replacement = [h.oursText, h.theirsText].filter(Boolean).join("\n");
+          break;
+        case "bothTheirsFirst":
+          replacement = [h.theirsText, h.oursText].filter(Boolean).join("\n");
+          break;
+        case "base":
+        case "unresolved":
+        default:
+          replacement = h.baseText;
+          break;
+      }
     }
 
     if (replacement.length > 0) {
@@ -78,11 +89,15 @@ function buildResultFromChoices(
 export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
   const { t } = useI18n();
   const [choices, setChoices] = useState<Record<number, HunkChoice>>({});
+  const [aiTexts, setAiTexts] = useState<Record<number, string>>({});
+  const [aiResolvingId, setAiResolvingId] = useState<number | null>(null);
   const [manualText, setManualText] = useState<string | null>(null);
   const [activeHunkId, setActiveHunkId] = useState<number | null>(null);
+  const [jumpToken, setJumpToken] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const aiProgress = useAiProgress();
 
   useEffect(() => {
     const initial: Record<number, HunkChoice> = {};
@@ -90,6 +105,7 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
       initial[h.id] = "unresolved";
     }
     setChoices(initial);
+    setAiTexts({});
     setManualText(null);
     setActiveHunkId(data.hunks[0]?.id ?? null);
     setScrollTop(0);
@@ -97,8 +113,8 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
   }, [data]);
 
   const { text: computedText, resultRanges } = useMemo(
-    () => buildResultFromChoices(data.base, data.hunks, choices),
-    [data.base, data.hunks, choices]
+    () => buildResultFromChoices(data.base, data.hunks, choices, aiTexts),
+    [data.base, data.hunks, choices, aiTexts]
   );
 
   const resultText = manualText ?? computedText;
@@ -118,8 +134,47 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
 
   const setHunkChoice = (id: number, choice: HunkChoice) => {
     setManualText(null);
+    setAiTexts((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setChoices((prev) => ({ ...prev, [id]: choice }));
     setStatusMsg(null);
+  };
+
+  const handleAiResolveHunk = async (hunk: MergeHunk) => {
+    if (aiResolvingId !== null) return;
+    const cfg = loadAiConfig();
+    if (!isAiConfigured(cfg)) {
+      setStatusMsg(t("ai.notConfigured"));
+      return;
+    }
+    setAiResolvingId(hunk.id);
+    setStatusMsg(t("ai.resolvingConflict"));
+    const progressChannel = aiProgress.start();
+    try {
+      const res = await invoke<AiConflictResolution>("ai_resolve_conflict_cmd", {
+        filePath: data.filePath,
+        baseText: hunk.baseText,
+        oursText: hunk.oursText,
+        theirsText: hunk.theirsText,
+        config: cfg,
+        progress: progressChannel,
+      });
+      setManualText(null);
+      setAiTexts((prev) => ({ ...prev, [hunk.id]: res.resolvedCode }));
+      setChoices((prev) => ({ ...prev, [hunk.id]: "ours" }));
+      setStatusMsg(
+        res.explanation ? `AI: ${res.explanation}` : t("ai.conflictResolved")
+      );
+    } catch (e) {
+      setStatusMsg(String(e));
+    } finally {
+      aiProgress.stop();
+      setAiResolvingId(null);
+    }
   };
 
   const resolveSimpleConflicts = () => {
@@ -149,11 +204,16 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
     setStatusMsg(side === "ours" ? t("merge.msgAcceptedLeft") : t("merge.msgAcceptedRight"));
   };
 
+  const focusHunk = (id: number) => {
+    setActiveHunkId(id);
+    setJumpToken((n) => n + 1);
+  };
+
   const stepActiveHunk = (dir: -1 | 1) => {
     if (data.hunks.length === 0) return;
     const idx = data.hunks.findIndex((h) => h.id === activeHunkId);
     const nextIdx = (idx + dir + data.hunks.length) % data.hunks.length;
-    setActiveHunkId(data.hunks[nextIdx].id);
+    focusHunk(data.hunks[nextIdx].id);
   };
 
   const handleSave = async (stage: boolean) => {
@@ -296,6 +356,12 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
         </div>
       </div>
 
+      <AiProgressPanel
+        progress={aiProgress.progress}
+        label={t("ai.resolvingConflict")}
+        className="ai-progress-banner"
+      />
+
       {/* Active hunk quick-resolve bar (JetBrains-style accept left / right / both) */}
       {activeHunk && (
         <div className="hunk-action-bar">
@@ -308,7 +374,7 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
                   className={`hunk-chip ${h.id === activeHunk.id ? "active" : ""} ${
                     c !== "unresolved" ? "resolved" : h.kind
                   }`}
-                  onClick={() => setActiveHunkId(h.id)}
+                  onClick={() => focusHunk(h.id)}
                 >
                   {c !== "unresolved" ? <Check size={11} /> : <GitMerge size={11} />}
                   #{i + 1}{" "}
@@ -323,6 +389,20 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
           </div>
 
           <div className="hunk-controls">
+            <button
+              className="btn btn-sm btn-ai"
+              disabled={aiResolvingId !== null}
+              onClick={() => void handleAiResolveHunk(activeHunk)}
+            >
+              {aiResolvingId === activeHunk.id ? (
+                <RefreshCw size={12} className="spin" />
+              ) : (
+                <Sparkles size={12} />
+              )}
+              {aiResolvingId === activeHunk.id
+                ? t("ai.resolvingConflict")
+                : t("ai.resolveConflict")}
+            </button>
             <button className="btn btn-sm btn-ours" onClick={() => setHunkChoice(activeHunk.id, "ours")}>
               <ArrowRight size={12} /> {t("merge.useLocal")}
             </button>
@@ -352,6 +432,11 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
             readOnly
             highlights={oursHighlights}
             scrollTop={scrollTop}
+            scrollToLine={
+              activeHunk && jumpToken > 0
+                ? { line: activeHunk.oursStart, token: jumpToken }
+                : null
+            }
             onScroll={setScrollTop}
           />
         </div>
@@ -383,6 +468,14 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
             filePath={data.filePath}
             highlights={resultHighlights}
             scrollTop={scrollTop}
+            scrollToLine={
+              activeHunk && jumpToken > 0
+                ? {
+                    line: resultRanges.get(activeHunk.id)?.start ?? activeHunk.baseStart,
+                    token: jumpToken,
+                  }
+                : null
+            }
             onScroll={setScrollTop}
             onChange={setManualText}
           />
@@ -413,6 +506,11 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
             readOnly
             highlights={theirsHighlights}
             scrollTop={scrollTop}
+            scrollToLine={
+              activeHunk && jumpToken > 0
+                ? { line: activeHunk.theirsStart, token: jumpToken }
+                : null
+            }
             onScroll={setScrollTop}
           />
         </div>
