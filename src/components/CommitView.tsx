@@ -28,6 +28,7 @@ import type {
   DiffChange,
   MergeResult,
   RepoInfo,
+  SkillEntry,
   StashEntry,
   TwoWayDiffData,
   WorkingChangeEntry,
@@ -50,7 +51,8 @@ import {
   loadActiveTemplateId,
   loadAiConfig,
   loadCommitTemplates,
-  loadDefaultSkillPath,
+  loadEnabledSkillPaths,
+  loadExtraSkillDirs,
   loadSkillPromptTemplate,
   saveActiveTemplateId,
   saveAiConfig,
@@ -102,6 +104,9 @@ export function CommitView({
   const [fileViewMode, setFileViewMode] = useState<FileViewMode>(loadFileViewMode);
   const [historyFile, setHistoryFile] = useState<string | null>(null);
   const [aiConfig, setAiConfig] = useState<AiCommitConfig>(loadAiConfig);
+  const [aiSyncTick, setAiSyncTick] = useState(0);
+  const [enabledSkillPaths, setEnabledSkillPaths] = useState<string[]>(loadEnabledSkillPaths);
+  const [discoveredSkills, setDiscoveredSkills] = useState<SkillEntry[]>([]);
   const [templates, setTemplates] = useState<CommitTemplate[]>(loadCommitTemplates);
   const [activeTemplateId, setActiveTemplateId] = useState<string | null>(loadActiveTemplateId);
   const [tplMenuOpen, setTplMenuOpen] = useState(false);
@@ -118,12 +123,41 @@ export function CommitView({
   const activeTemplate = templates.find((tpl) => tpl.id === activeTemplateId) ?? null;
   const aiSummary = getAiConfigSummary(aiConfig);
   const canUseSkills = supportsSkills(aiConfig);
+  const activeEnabledSkills = enabledSkillPaths
+    .map((p) => discoveredSkills.find((s) => s.path === p))
+    .filter((s): s is SkillEntry => Boolean(s));
+  const enabledSkillsCount = enabledSkillPaths.length;
 
   useEffect(() => {
-    const sync = () => setAiConfig(loadAiConfig());
+    const sync = () => {
+      setAiConfig(loadAiConfig());
+      setEnabledSkillPaths(loadEnabledSkillPaths());
+      setAiSyncTick((n) => n + 1);
+    };
     window.addEventListener(AI_CONFIG_CHANGED_EVENT, sync);
     return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, sync);
   }, []);
+
+  useEffect(() => {
+    if (!canUseSkills) {
+      setDiscoveredSkills([]);
+      return;
+    }
+    let cancelled = false;
+    invoke<SkillEntry[]>("discover_skills_cmd", {
+      repoPath,
+      extraDirs: loadExtraSkillDirs(),
+    })
+      .then((list) => {
+        if (!cancelled) setDiscoveredSkills(list);
+      })
+      .catch(() => {
+        if (!cancelled) setDiscoveredSkills([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canUseSkills, repoPath, aiSyncTick]);
 
   useEffect(() => {
     if (!tplMenuOpen) return;
@@ -170,13 +204,13 @@ export function CommitView({
     setGeneratingAi(true);
     const progressChannel = commitProgress.start();
     try {
-      const defaultSkill = supportsSkills(freshConfig) ? loadDefaultSkillPath() : null;
+      const enabledSkills = supportsSkills(freshConfig) ? loadEnabledSkillPaths(freshConfig) : [];
       const answerStr = typeof userAnswer === "string" ? userAnswer.trim() : "";
       const result = await invoke<AiCommitGenResult>("generate_ai_commit_cmd", {
         repoPath,
         files,
         template: activeTemplate?.content ?? null,
-        skillPaths: defaultSkill ? [defaultSkill] : [],
+        skillPaths: enabledSkills,
         userAnswer: answerStr ? answerStr : null,
         config: freshConfig,
         progress: progressChannel,
@@ -199,8 +233,8 @@ export function CommitView({
 
   const handleOpenCommitInTerminal = async () => {
     const freshConfig = loadAiConfig();
-    const defaultSkill = supportsSkills(freshConfig) ? loadDefaultSkillPath() : null;
-    if (!defaultSkill) return;
+    const firstSkill = supportsSkills(freshConfig) ? loadEnabledSkillPaths()[0] ?? null : null;
+    if (!firstSkill) return;
     const files = Array.from(checkedPaths);
     const baseHint = commitClarify?.question
       ? `${commitClarify.question}\n${clarifyAnswer.trim()}`.trim()
@@ -208,7 +242,7 @@ export function CommitView({
     try {
       await invoke<string>("run_skill_in_terminal_cmd", {
         repoPath,
-        skillPath: defaultSkill,
+        skillPath: firstSkill,
         instruction: baseHint,
         selectedFiles: files,
         promptTemplate: loadSkillPromptTemplate(),
@@ -235,11 +269,11 @@ export function CommitView({
     setReviewOutput("");
     const progressChannel = reviewProgress.start();
     try {
-      const defaultSkill = supportsSkills(freshConfig) ? loadDefaultSkillPath() : null;
+      const enabledSkills = supportsSkills(freshConfig) ? loadEnabledSkillPaths(freshConfig) : [];
       const report = await invoke<string>("ai_review_changes_cmd", {
         repoPath,
         files,
-        skillPaths: defaultSkill ? [defaultSkill] : [],
+        skillPaths: enabledSkills,
         config: freshConfig,
         progress: progressChannel,
       });
@@ -629,12 +663,28 @@ export function CommitView({
                 </button>
 
                 <button
-                  className="icon-btn"
+                  className={`btn btn-sm commit-skill-btn ${
+                    canUseSkills && enabledSkillsCount > 0 ? "is-on" : ""
+                  }`}
                   disabled={!canUseSkills}
-                  onClick={() => setSkillRunnerPath(null)}
-                  title={canUseSkills ? t("skills.title") : t("skills.cliOnlyTooltip")}
+                  onClick={() => setAiModalTab("skills")}
+                  title={
+                    canUseSkills
+                      ? activeEnabledSkills.length > 0
+                        ? `${t("skills.title")} · ${activeEnabledSkills.map((s) => s.name).join(", ")}`
+                        : `${t("skills.title")} (${enabledSkillsCount})`
+                      : t("ai.notConfigured")
+                  }
                 >
-                  <Zap size={13} />
+                  <Zap size={12} />
+                  <span className="commit-skill-label">
+                    {activeEnabledSkills.length === 1
+                      ? activeEnabledSkills[0].name
+                      : t("skills.btn")}
+                  </span>
+                  {canUseSkills && enabledSkillsCount > 0 && (
+                    <span className="skills-count-badge">{enabledSkillsCount}</span>
+                  )}
                 </button>
 
                 <div className="tpl-dropdown-wrap" onClick={(e) => e.stopPropagation()}>

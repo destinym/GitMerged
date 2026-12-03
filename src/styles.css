@@ -2131,6 +2131,113 @@ body,
   color: #6ea8ff;
 }
 
+.ai-engine-btn.is-on {
+  border-color: rgba(163, 113, 247, 0.45);
+  background: rgba(163, 113, 247, 0.12);
+  color: var(--text-primary);
+}
+
+.ai-engine-btn.is-on:hover:not(:disabled) {
+  border-color: rgba(163, 113, 247, 0.8);
+  background: rgba(163, 113, 247, 0.22);
+}
+
+.ai-engine-btn.is-on svg:first-child {
+  color: #b68eff;
+}
+
+.skills-trigger-btn.is-on {
+  border-color: rgba(240, 173, 78, 0.45);
+  background: rgba(240, 173, 78, 0.12);
+  color: var(--text-primary);
+}
+
+.skills-trigger-btn.is-on:hover:not(:disabled) {
+  border-color: rgba(240, 173, 78, 0.8);
+  background: rgba(240, 173, 78, 0.22);
+}
+
+.skills-trigger-btn.is-on svg:first-child {
+  color: #f5b95b;
+}
+
+.skills-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  background: rgba(240, 173, 78, 0.22);
+  color: #f5b95b;
+}
+
+.commit-skill-btn {
+  max-width: 148px;
+}
+
+.commit-skill-btn.is-on {
+  border-color: rgba(240, 173, 78, 0.45);
+  background: rgba(240, 173, 78, 0.12);
+  color: var(--text-primary);
+}
+
+.commit-skill-btn.is-on:hover:not(:disabled) {
+  border-color: rgba(240, 173, 78, 0.8);
+  background: rgba(240, 173, 78, 0.22);
+}
+
+.commit-skill-btn.is-on svg:first-child {
+  color: #f5b95b;
+}
+
+.commit-skill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skill-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-root);
+}
+
+.skill-search-box:focus-within {
+  border-color: var(--accent);
+}
+
+.skill-search-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.skill-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.skill-search-input::placeholder {
+  color: var(--text-muted);
+}
+
+.skill-search-clear {
+  padding: 2px;
+}
+
 .pr-menu {
   position: absolute;
   top: calc(100% + 5px);

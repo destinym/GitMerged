@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Play, RefreshCw, RotateCcw, Save, Sparkles, Terminal, X, Zap } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Play, RefreshCw, RotateCcw, Save, Search, Sparkles, Terminal, X, Zap } from "lucide-react";
 import type { AiCommitConfig, SkillEntry, SkillPrSubmitResult } from "../types";
 import {
   AI_CONFIG_CHANGED_EVENT,
@@ -8,11 +8,12 @@ import {
   getAiConfigSummary,
   isAiConfigured,
   loadAiConfig,
-  loadDefaultSkillPath,
+  loadEnabledSkillPaths,
   loadExtraSkillDirs,
   loadSkillPromptTemplate,
   saveSkillPromptTemplate,
   supportsSkills,
+  supportsTerminalSkills,
 } from "./AiSettingsModal";
 import { useI18n } from "../i18n";
 import { AiProgressPanel } from "./AiProgressPanel";
@@ -37,8 +38,9 @@ export function SkillRunnerModal({
 }: SkillRunnerModalProps) {
   const { t } = useI18n();
   const [skills, setSkills] = useState<SkillEntry[]>([]);
+  const [skillSearch, setSkillSearch] = useState("");
   const [selectedPath, setSelectedPath] = useState<string>(
-    initialSkillPath ?? loadDefaultSkillPath() ?? ""
+    initialSkillPath ?? loadEnabledSkillPaths()[0] ?? ""
   );
   const [instruction, setInstruction] = useState("");
   const [promptTemplate, setPromptTemplate] = useState<string>(loadSkillPromptTemplate);
@@ -53,6 +55,7 @@ export function SkillRunnerModal({
   const [aiConfig, setAiConfig] = useState<AiCommitConfig>(loadAiConfig);
   const aiProgress = useAiProgress();
   const canUseSkills = supportsSkills(aiConfig);
+  const canRunInTerminal = supportsTerminalSkills(aiConfig);
   const aiSummary = getAiConfigSummary(aiConfig);
 
   useEffect(() => {
@@ -70,7 +73,7 @@ export function SkillRunnerModal({
       .then((list) => {
         if (cancelled) return;
         setSkills(list);
-        const preferred = initialSkillPath ?? loadDefaultSkillPath();
+        const preferred = initialSkillPath ?? loadEnabledSkillPaths()[0] ?? null;
         if (preferred && list.some((s) => s.path === preferred)) {
           setSelectedPath(preferred);
         } else if (list.length > 0 && !list.some((s) => s.path === selectedPath)) {
@@ -135,8 +138,8 @@ export function SkillRunnerModal({
   const handleRunInTerminal = async () => {
     if (!selectedPath || launchingTerminal) return;
     const cfg: AiCommitConfig = loadAiConfig();
-    if (!supportsSkills(cfg)) {
-      setError(t("skills.injectHint"));
+    if (!supportsTerminalSkills(cfg)) {
+      setError(t("skills.cliOnlyTooltip"));
       return;
     }
     if (!isAiConfigured(cfg)) {
@@ -204,20 +207,70 @@ export function SkillRunnerModal({
             <div className="empty-hint">{t("skills.empty")}</div>
           ) : (
             <>
-              <label className="modal-field">
+              <div className="modal-field">
                 <span className="modal-label">{t("skills.selectSkill")}</span>
-                <select
-                  className="modal-input"
-                  value={selectedPath}
-                  onChange={(e) => setSelectedPath(e.target.value)}
-                >
-                  {skills.map((s) => (
-                    <option key={s.path} value={s.path}>
-                      {s.name} ({s.source})
-                    </option>
-                  ))}
-                </select>
-              </label>
+                <div className="skill-search-box">
+                  <Search size={12} className="skill-search-icon" />
+                  <input
+                    type="text"
+                    className="skill-search-input"
+                    value={skillSearch}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setSkillSearch(next);
+                      const q = next.trim().toLowerCase();
+                      if (q) {
+                        const matched = skills.filter(
+                          (s) =>
+                            s.name.toLowerCase().includes(q) ||
+                            s.description.toLowerCase().includes(q) ||
+                            s.source.toLowerCase().includes(q)
+                        );
+                        if (matched.length > 0 && !matched.some((s) => s.path === selectedPath)) {
+                          setSelectedPath(matched[0].path);
+                        }
+                      }
+                    }}
+                    placeholder={t("skills.searchPlaceholder")}
+                  />
+                  {skillSearch && (
+                    <button
+                      type="button"
+                      className="icon-btn skill-search-clear"
+                      onClick={() => setSkillSearch("")}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+                {(() => {
+                  const q = skillSearch.trim().toLowerCase();
+                  const filtered = q
+                    ? skills.filter(
+                        (s) =>
+                          s.name.toLowerCase().includes(q) ||
+                          s.description.toLowerCase().includes(q) ||
+                          s.source.toLowerCase().includes(q)
+                      )
+                    : skills;
+                  if (filtered.length === 0) {
+                    return <div className="empty-hint">{t("skills.noMatch")}</div>;
+                  }
+                  return (
+                    <select
+                      className="modal-input"
+                      value={selectedPath}
+                      onChange={(e) => setSelectedPath(e.target.value)}
+                    >
+                      {filtered.map((s) => (
+                        <option key={s.path} value={s.path}>
+                          {s.name} ({s.source})
+                        </option>
+                      ))}
+                    </select>
+                  );
+                })()}
+              </div>
 
               {activeSkill?.description && (
                 <div className="skill-desc-box">{activeSkill.description}</div>
@@ -292,9 +345,9 @@ export function SkillRunnerModal({
               <div className="skill-run-actions">
                 <button
                   className="btn btn-sm"
-                  disabled={launchingTerminal || !selectedPath}
+                  disabled={!canRunInTerminal || launchingTerminal || !selectedPath}
                   onClick={() => void handleRunInTerminal()}
-                  title={t("skills.runInTerminalHint")}
+                  title={canRunInTerminal ? t("skills.runInTerminalHint") : t("skills.cliOnlyTooltip")}
                 >
                   {launchingTerminal ? <RefreshCw size={12} className="spin" /> : <Terminal size={12} />}
                   <span>{t("skills.runInTerminal")}</span>
@@ -380,8 +433,15 @@ function splitPrTitleAndBody(markdown: string): { prTitle: string; prBody: strin
 }
 
 export async function resolvePrSkillPath(repoPath: string): Promise<string | null> {
-  const def = loadDefaultSkillPath();
-  if (def) return def;
+  const enabled = loadEnabledSkillPaths();
+  if (enabled.length > 0) {
+    const preferred =
+      enabled.find((p) => p.toLowerCase().includes("rdm-skills-plus")) ??
+      enabled.find((p) => p.toLowerCase().includes("pr")) ??
+      enabled.find((p) => p.toLowerCase().includes("rdm")) ??
+      enabled[0];
+    return preferred;
+  }
   try {
     const list = await invoke<SkillEntry[]>("discover_skills_cmd", {
       repoPath,

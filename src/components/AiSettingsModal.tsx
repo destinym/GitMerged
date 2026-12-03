@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Check, FileText, FolderOpen, Play, Plus, RefreshCw, RotateCcw, Sparkles, Square, Star, Terminal, Trash2, X, Zap } from "lucide-react";
+import { Check, FileText, FolderOpen, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Square, Terminal, Trash2, X, Zap } from "lucide-react";
 import type { AiCommitConfig, AiProvider, CommitTemplate, SkillEntry } from "../types";
 import { useI18n } from "../i18n";
 
@@ -77,27 +77,74 @@ export function saveDefaultSkillPath(path: string | null) {
   try {
     if (path) localStorage.setItem(DEFAULT_SKILL_KEY, path);
     else localStorage.removeItem(DEFAULT_SKILL_KEY);
+    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
   } catch {
     // ignore
   }
 }
 
-export function loadEnabledSkillPaths(): string[] {
+const ENABLED_SKILLS_BY_SCOPE_KEY = "gitmerged.ai.enabledSkillsByScope.v1";
+
+export function getAiSkillScopeKey(cfg: AiCommitConfig): string {
+  if (cfg.provider === "cli") {
+    const bin =
+      cfg.cliCommand
+        .trim()
+        .split(/\s+/)[0]
+        ?.split(/[\\/]/)
+        .pop()
+        ?.toLowerCase() || "cli";
+    return `cli:${bin}`;
+  }
+  const model = cfg.model.trim().toLowerCase() || "default";
+  return `${cfg.provider}:${model}`;
+}
+
+function readEnabledSkillsScopeMap(): Record<string, string[]> {
   try {
-    const raw = localStorage.getItem(ENABLED_SKILLS_KEY);
+    const raw = localStorage.getItem(ENABLED_SKILLS_BY_SCOPE_KEY);
     if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, string[]>;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+export function loadEnabledSkillPaths(cfg?: AiCommitConfig): string[] {
+  try {
+    const scopeKey = getAiSkillScopeKey(cfg ?? loadAiConfig());
+    const map = readEnabledSkillsScopeMap();
+    if (Object.prototype.hasOwnProperty.call(map, scopeKey)) {
+      const list = map[scopeKey];
+      return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string") : [];
+    }
+    // Migrate legacy global enabled/default skills on first access for a scope
+    const raw = localStorage.getItem(ENABLED_SKILLS_KEY);
+    if (raw !== null) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === "string");
     }
+    const legacy = localStorage.getItem(DEFAULT_SKILL_KEY);
+    if (legacy) return [legacy];
   } catch {
     // ignore
   }
   return [];
 }
 
-export function saveEnabledSkillPaths(paths: string[]) {
+export function saveEnabledSkillPaths(paths: string[], cfg?: AiCommitConfig) {
   try {
-    localStorage.setItem(ENABLED_SKILLS_KEY, JSON.stringify(paths));
+    const scopeKey = getAiSkillScopeKey(cfg ?? loadAiConfig());
+    const unique = Array.from(new Set(paths.filter(Boolean)));
+    const map = readEnabledSkillsScopeMap();
+    map[scopeKey] = unique;
+    localStorage.setItem(ENABLED_SKILLS_BY_SCOPE_KEY, JSON.stringify(map));
+    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
   } catch {
     // ignore
   }
@@ -119,6 +166,7 @@ export function loadExtraSkillDirs(): string[] {
 export function saveExtraSkillDirs(dirs: string[]) {
   try {
     localStorage.setItem(EXTRA_SKILL_DIRS_KEY, JSON.stringify(dirs));
+    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
   } catch {
     // ignore
   }
@@ -178,6 +226,10 @@ export function saveAiConfig(cfg: AiCommitConfig) {
 }
 
 export function supportsSkills(cfg: AiCommitConfig): boolean {
+  return isAiConfigured(cfg);
+}
+
+export function supportsTerminalSkills(cfg: AiCommitConfig): boolean {
   return cfg.provider === "cli";
 }
 
@@ -332,7 +384,11 @@ export function AiSettingsModal({
   const [newContent, setNewContent] = useState("");
   const [skills, setSkills] = useState<SkillEntry[]>([]);
   const [loadingSkills, setLoadingSkills] = useState(false);
-  const [defaultSkillPath, setDefaultSkillPath] = useState<string | null>(loadDefaultSkillPath);
+  const [skillSearch, setSkillSearch] = useState("");
+  const draftSkillScopeKey = getAiSkillScopeKey(draft);
+  const [enabledSkillPaths, setEnabledSkillPaths] = useState<string[]>(() =>
+    loadEnabledSkillPaths(config)
+  );
   const [prTemplate, setPrTemplate] = useState<string>(loadPrTemplate);
   const [skillPromptTemplate, setSkillPromptTemplate] = useState<string>(loadSkillPromptTemplate);
   const [extraDirsText, setExtraDirsText] = useState<string>(() =>
@@ -421,10 +477,16 @@ export function AiSettingsModal({
     }
   };
 
-  const toggleDefaultSkill = (path: string) => {
-    const next = defaultSkillPath === path ? null : path;
-    setDefaultSkillPath(next);
-    saveDefaultSkillPath(next);
+  useEffect(() => {
+    setEnabledSkillPaths(loadEnabledSkillPaths(draft));
+  }, [draftSkillScopeKey]);
+
+  const toggleEnabledSkill = (path: string) => {
+    setEnabledSkillPaths((prev) => {
+      const next = prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path];
+      saveEnabledSkillPaths(next, draft);
+      return next;
+    });
   };
   const [detectedClis, setDetectedClis] = useState<
     Array<{ id: string; label: string; command: string; available: boolean }>
@@ -472,10 +534,18 @@ export function AiSettingsModal({
   };
 
   useEffect(() => {
+    if (canUseSkills) {
+      scanSkills();
+    } else {
+      setSkills([]);
+    }
+  }, [canUseSkills, repoPath]);
+
+  useEffect(() => {
     if (tab === "skills" && canUseSkills) {
       scanSkills();
     }
-  }, [tab, canUseSkills]);
+  }, [tab]);
 
   const handleSaveExtraDirs = () => {
     const dirs = extraDirsText
@@ -558,7 +628,7 @@ export function AiSettingsModal({
             className={`commit-subtab ${tab === "skills" ? "active" : ""}`}
             onClick={() => setTab("skills")}
           >
-            <Zap size={12} /> {t("ai.tabSkills")}
+            <Zap size={12} /> {t("ai.tabSkills")} ({enabledSkillPaths.length})
           </button>
         </div>
 
@@ -568,16 +638,6 @@ export function AiSettingsModal({
               <div className="modal-field">
                 <span className="modal-label">{t("ai.providerLabel")}</span>
                 <div className="ai-provider-segmented" role="tablist">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={draft.provider === "cli"}
-                    className={`ai-provider-seg-btn ${draft.provider === "cli" ? "is-active" : ""}`}
-                    onClick={() => handleSwitchProvider("cli")}
-                  >
-                    <Terminal size={12} />
-                    <span>{t("ai.providerTabCli")}</span>
-                  </button>
                   <button
                     type="button"
                     role="tab"
@@ -597,6 +657,16 @@ export function AiSettingsModal({
                   >
                     <Sparkles size={12} />
                     <span>{t("ai.providerTabAnthropic")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={draft.provider === "cli"}
+                    className={`ai-provider-seg-btn ${draft.provider === "cli" ? "is-active" : ""}`}
+                    onClick={() => handleSwitchProvider("cli")}
+                  >
+                    <Terminal size={12} />
+                    <span>{t("ai.providerTabCli")}</span>
                   </button>
                 </div>
               </div>
@@ -811,7 +881,11 @@ export function AiSettingsModal({
                   onClick={() => void handleTestConnection()}
                 >
                   {testing ? <RefreshCw size={12} className="spin" /> : <Play size={12} />}{" "}
-                  {testing ? t("ai.testing") : t("ai.testBtn")}
+                  {testing
+                    ? t("ai.testing")
+                    : draft.provider === "cli"
+                      ? t("ai.testCliBtn")
+                      : t("ai.testBtn")}
                 </button>
                 {testing && draft.provider === "cli" && (
                   <button
@@ -923,7 +997,6 @@ export function AiSettingsModal({
                 <button
                   className="btn btn-sm btn-primary"
                   onClick={() => {
-                    setDraft((prev) => ({ ...prev, provider: "cli" }));
                     setTab("ai");
                   }}
                 >
@@ -936,6 +1009,28 @@ export function AiSettingsModal({
                   {t("skills.cliModeHint", { cli: draftSummary.label })}
                 </div>
 
+                {skills.length > 0 && (
+                  <div className="skill-search-box">
+                    <Search size={12} className="skill-search-icon" />
+                    <input
+                      type="text"
+                      className="skill-search-input"
+                      value={skillSearch}
+                      onChange={(e) => setSkillSearch(e.target.value)}
+                      placeholder={t("skills.searchPlaceholder")}
+                    />
+                    {skillSearch && (
+                      <button
+                        type="button"
+                        className="icon-btn skill-search-clear"
+                        onClick={() => setSkillSearch("")}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="tpl-list">
                   {loadingSkills ? (
                     <div className="empty-hint">
@@ -943,26 +1038,50 @@ export function AiSettingsModal({
                     </div>
                   ) : skills.length === 0 ? (
                     <div className="empty-hint">{t("skills.empty")}</div>
-                  ) : (
-                    skills.map((s) => {
-                      const isDefault = defaultSkillPath === s.path;
+                  ) : (() => {
+                    const q = skillSearch.trim().toLowerCase();
+                    const filtered = skills
+                      .filter((s) => {
+                        if (!q) return true;
+                        return (
+                          s.name.toLowerCase().includes(q) ||
+                          s.description.toLowerCase().includes(q) ||
+                          s.source.toLowerCase().includes(q) ||
+                          s.path.toLowerCase().includes(q)
+                        );
+                      })
+                      .sort((a, b) => {
+                        const ae = enabledSkillPaths.includes(a.path) ? 0 : 1;
+                        const be = enabledSkillPaths.includes(b.path) ? 0 : 1;
+                        return ae - be;
+                      });
+                    if (filtered.length === 0) {
+                      return <div className="empty-hint">{t("skills.noMatch")}</div>;
+                    }
+                    return filtered.map((s) => {
+                      const isEnabled = enabledSkillPaths.includes(s.path);
                       return (
                         <div
                           key={s.path}
-                          className={`tpl-card ${isDefault ? "is-active" : ""}`}
+                          className={`tpl-card ${isEnabled ? "is-active" : ""}`}
                         >
                           <div className="tpl-card-head">
-                            <span className="modal-checkbox">
+                            <label className="modal-checkbox">
+                              <input
+                                type="checkbox"
+                                checked={isEnabled}
+                                onChange={() => toggleEnabledSkill(s.path)}
+                              />
                               <span className="tpl-card-name">{s.name}</span>
                               <span className="tree-count">{s.source}</span>
-                            </span>
+                            </label>
                             <div className="inline-btns">
                               <button
-                                className={`btn-tiny ${isDefault ? "btn-tpl-active" : ""}`}
-                                onClick={() => toggleDefaultSkill(s.path)}
+                                className={`btn-tiny ${isEnabled ? "btn-tpl-active" : ""}`}
+                                onClick={() => toggleEnabledSkill(s.path)}
                               >
-                                <Star size={10} />{" "}
-                                {isDefault ? t("skills.defaultBadge") : t("skills.setDefault")}
+                                <Check size={10} />{" "}
+                                {isEnabled ? t("skills.enabled") : t("skills.enable")}
                               </button>
                               {onRunSkill && (
                                 <button
@@ -982,8 +1101,8 @@ export function AiSettingsModal({
                           )}
                         </div>
                       );
-                    })
-                  )}
+                    });
+                  })()}
                 </div>
 
                 <div className="tpl-add-box">

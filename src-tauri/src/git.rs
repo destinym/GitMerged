@@ -1508,8 +1508,8 @@ fn invoke_ai_model(
             config.cli_timeout_secs(),
             progress,
         ),
-        "anthropic" => call_anthropic_api(config, system_prompt, user_prompt),
-        _ => call_openai_compatible_api(config, system_prompt, user_prompt),
+        "anthropic" => call_anthropic_api(config, system_prompt, user_prompt, progress),
+        _ => call_openai_compatible_api(config, system_prompt, user_prompt, progress),
     }
 }
 
@@ -1741,6 +1741,117 @@ fn parse_commit_gen_json(raw: &str) -> Option<AiCommitGenResult> {
     })
 }
 
+fn build_commit_skill_instructions_block(skill_paths: &[String]) -> String {
+    let mut seen = HashSet::new();
+    let mut blocks = Vec::new();
+    for raw in skill_paths {
+        let p = raw.trim();
+        if p.is_empty() || !seen.insert(p.to_string()) {
+            continue;
+        }
+        let path_obj = Path::new(p);
+        let dir_path = path_obj.parent();
+        let skill_dir = dir_path
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        // If this is a multi-skill bundle (e.g. rdm-skills-plus/SKILL.md) with a dedicated
+        // commit sub-skill under `skills/`, inline it directly for faster, cleaner prompts.
+        let commit_subskill = dir_path.and_then(|d| {
+            let sub_dir = d.join("skills");
+            let entries = fs::read_dir(&sub_dir).ok()?;
+            let mut candidates: Vec<std::path::PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|fp| {
+                    fp.is_file()
+                        && fp
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| {
+                                let lower = n.to_lowercase();
+                                lower.ends_with(".md") && lower.contains("commit")
+                            })
+                            .unwrap_or(false)
+                })
+                .collect();
+            candidates.sort();
+            candidates.into_iter().next()
+        });
+
+        let target_path = commit_subskill.as_deref().unwrap_or(path_obj);
+        let Ok(content) = fs::read_to_string(target_path) else {
+            continue;
+        };
+        let fallback_name = dir_path
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill");
+        let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
+        blocks.push(format!(
+            "=== Agent Skill: {skill_name} ===\n\
+             Skill Directory: {skill_dir}\n\
+             Skill File: {}\n\n\
+             {}",
+            target_path.to_string_lossy(),
+            content.trim()
+        ));
+    }
+    blocks.join("\n\n")
+}
+
+fn prefetch_rdm_commit_context(repo_path: &str, skill_paths: &[String]) -> Option<String> {
+    let script_path = skill_paths.iter().find_map(|raw| {
+        let p = Path::new(raw.trim()).parent()?.join("scripts").join("rdm_api.py");
+        p.is_file().then_some(p)
+    })?;
+
+    let out = Command::new("python3")
+        .arg(&script_path)
+        .arg("prepare-commit")
+        .arg("--cwd")
+        .arg(repo_path)
+        .current_dir(repo_path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let val: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+
+    let mut lines = Vec::new();
+    if let Some(last) = val.get("last_task_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        lines.push(format!("Last Commit Task ID: #{last}"));
+    }
+    if let Some(tasks) = val.get("tasks").and_then(|v| v.as_array()) {
+        if tasks.is_empty() {
+            lines.push("Active RDM Tasks: (none found)".to_string());
+        } else {
+            lines.push("Active RDM Tasks:".to_string());
+            for t in tasks.iter().take(25) {
+                let id = t.get("identifier").and_then(|v| v.as_str()).unwrap_or("");
+                let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let state = t.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                if !id.is_empty() {
+                    if state.is_empty() {
+                        lines.push(format!("- #{id}: {title}"));
+                    } else {
+                        lines.push(format!("- #{id}: {title} [{state}]"));
+                    }
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "=== Pre-fetched RDM Tasks (already fetched by GitMerged; do NOT re-run prepare-commit) ===\n{}",
+            lines.join("\n")
+        ))
+    }
+}
+
 pub fn generate_ai_commit_message(
     repo_path: &str,
     files: &[String],
@@ -1751,8 +1862,13 @@ pub fn generate_ai_commit_message(
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<AiCommitGenResult, String> {
     let diff_text = collect_diff_for_ai(repo_path, files)?;
-    let skill_block = if config.provider == "cli" && !skill_paths.is_empty() {
-        build_skill_instructions_block(skill_paths)
+    let skill_block = if !skill_paths.is_empty() {
+        build_commit_skill_instructions_block(skill_paths)
+    } else {
+        String::new()
+    };
+    let rdm_context = if !skill_block.is_empty() {
+        prefetch_rdm_commit_context(repo_path, skill_paths).unwrap_or_default()
     } else {
         String::new()
     };
@@ -1763,11 +1879,15 @@ pub fn generate_ai_commit_message(
         "请使用简洁、专业的中文撰写提交信息（保留 Conventional Commits 英文前缀如 feat:/fix:/refactor:）。"
     };
 
-    let template_rule = match template.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        Some(tpl) => format!(
-            "\nYou MUST strictly follow this commit template structure:\n---\n{tpl}\n---\n"
-        ),
-        None => "\nUse Conventional Commits format (e.g. `feat: ...`, `fix: ...`). Keep the subject line <= 72 chars. Add brief bullet points in body only if changes are multi-part.\n".to_string(),
+    let template_rule = if !skill_block.is_empty() {
+        "\nStrictly follow the commit message format defined in the attached Agent Skill (e.g. `<type>: <subject>` without adding extra `(scope)` unless the skill explicitly requires it, plus any required `RELEVANTS:` / `CLOSES:` task lines).\n".to_string()
+    } else {
+        match template.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(tpl) => format!(
+                "\nYou MUST strictly follow this commit template structure:\n---\n{tpl}\n---\n"
+            ),
+            None => "\nUse Conventional Commits format (e.g. `feat: ...`, `fix: ...`). Keep the subject line <= 72 chars. Add brief bullet points in body only if changes are multi-part.\n".to_string(),
+        }
     };
 
     let custom_rule = if config.custom_prompt.trim().is_empty() {
@@ -1810,8 +1930,13 @@ pub fn generate_ai_commit_message(
             Some(ans) => format!("\n\n=== User Clarification ===\n{ans}"),
             None => String::new(),
         };
+        let rdm_block = if rdm_context.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{rdm_context}")
+        };
         let usr = format!(
-            "{skill_block}\n\n=== Code Changes (Repo: {repo_path}) ===\n\
+            "{skill_block}{rdm_block}\n\n=== Code Changes (Repo: {repo_path}) ===\n\
              Generate a git commit message for the following code changes:\n\n{diff_text}{clarification_block}"
         );
         (sys, usr)
@@ -1912,7 +2037,7 @@ pub fn ai_review_changes(
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
     let diff_text = collect_diff_for_ai(repo_path, files)?;
-    let skill_block = if config.provider == "cli" && !skill_paths.is_empty() {
+    let skill_block = if !skill_paths.is_empty() {
         build_skill_instructions_block(skill_paths)
     } else {
         String::new()
@@ -2064,7 +2189,7 @@ pub fn ai_generate_pr(
     let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".to_string());
-    let skill_block = if config.provider == "cli" && !skill_paths.is_empty() {
+    let skill_block = if !skill_paths.is_empty() {
         build_pr_skill_instructions_block(skill_paths)
     } else {
         String::new()
@@ -2754,13 +2879,6 @@ pub fn run_skill(
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
-    if config.provider != "cli" {
-        return Err(
-            "Skills are only supported with a local system CLI provider (e.g. claude, agy, codex, opencode)."
-                .to_string(),
-        );
-    }
-
     let cli_prompt = build_skill_prompt(
         repo_path,
         skill_path,
@@ -2769,15 +2887,21 @@ pub fn run_skill(
         prompt_template,
     )?;
 
-    let cli_cmd = ensure_noninteractive_skill_permissions(&config.cli_command);
-    let raw = call_ai_cli_in_dir(
-        &cli_cmd,
-        repo_path,
-        &cli_prompt,
-        config.cli_timeout_secs(),
-        progress,
-    )?;
-    Ok(raw.trim().to_string())
+    if config.provider == "cli" {
+        let cli_cmd = ensure_noninteractive_skill_permissions(&config.cli_command);
+        let raw = call_ai_cli_in_dir(
+            &cli_cmd,
+            repo_path,
+            &cli_prompt,
+            config.cli_timeout_secs(),
+            progress,
+        )?;
+        Ok(raw.trim().to_string())
+    } else {
+        let system_prompt = "You are an expert software engineer following the attached Agent Skill instructions and Git context. Provide a clear, concise, actionable response.";
+        let raw = invoke_ai_model(config, Some(repo_path), system_prompt, &cli_prompt, progress)?;
+        Ok(raw.trim().to_string())
+    }
 }
 
 pub fn run_skill_in_terminal(
@@ -2938,7 +3062,10 @@ fn call_openai_compatible_api(
     config: &AiCommitConfig,
     system_prompt: &str,
     user_prompt: &str,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Write};
+
     let base = config.base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("AI Base URL is not configured.".to_string());
@@ -2952,7 +3079,8 @@ fn call_openai_compatible_api(
         format!("{base}/chat/completions")
     };
 
-    let body = serde_json::json!({
+    let use_stream = progress.is_some();
+    let mut body = serde_json::json!({
         "model": config.model.trim(),
         "temperature": 0.2,
         "messages": [
@@ -2960,19 +3088,17 @@ fn call_openai_compatible_api(
             { "role": "user", "content": user_prompt }
         ]
     });
+    if use_stream {
+        body["stream"] = serde_json::Value::Bool(true);
+    }
     let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
 
     let mut cmd = Command::new("curl");
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "45",
-        "-X",
-        "POST",
-        &endpoint,
-        "-H",
-        "Content-Type: application/json",
-    ]);
+    cmd.args(["-sS", "--max-time", "120", "-X", "POST"]);
+    if use_stream {
+        cmd.arg("-N");
+    }
+    cmd.args([&endpoint, "-H", "Content-Type: application/json"]);
     if !config.api_key.trim().is_empty() {
         cmd.args(["-H", &format!("Authorization: Bearer {}", config.api_key.trim())]);
     }
@@ -2981,26 +3107,177 @@ fn call_openai_compatible_api(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let started = Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to invoke curl: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
         stdin
             .write_all(body_str.as_bytes())
             .map_err(|e| format!("Failed to write request body: {e}"))?;
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed to read AI response: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+    if !use_stream {
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed to read AI response: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("AI request failed: {stderr}"));
+        }
+
+        let resp_text = String::from_utf8_lossy(&output.stdout);
+        let json: serde_json::Value = serde_json::from_str(&resp_text).map_err(|e| {
+            format!(
+                "Invalid JSON from AI API: {e} — {}",
+                truncate_for_log(&resp_text, 300)
+            )
+        })?;
+        if let Some(err) = json.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string());
+            return Err(format!("AI API error: {msg}"));
+        }
+
+        return json
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                format!(
+                    "Unexpected AI response: {}",
+                    truncate_for_log(&resp_text, 300)
+                )
+            });
+    }
+
+    // Streaming SSE mode: emit deltas to progress callback in real time
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&AiProgress {
+            elapsed_secs: 0,
+            output_bytes: 0,
+            chunk: String::new(),
+        });
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture curl stdout.".to_string())?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || -> String {
+        use std::io::Read;
+        let mut s = String::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let mut accumulated = String::new();
+    let mut raw_fallback = String::new();
+    let mut saw_sse = false;
+    let mut stream_bytes: usize = 0;
+    let mut api_error: Option<String> = None;
+
+    let reader = BufReader::new(stdout);
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(data) = trimmed.strip_prefix("data:") {
+            saw_sse = true;
+            let payload = data.trim();
+            if payload == "[DONE]" {
+                break;
+            }
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
+                if let Some(err) = json.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| err.to_string());
+                    api_error = Some(format!("AI API error: {msg}"));
+                    break;
+                }
+                let reasoning = json
+                    .pointer("/choices/0/delta/reasoning_content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let delta = json
+                    .pointer("/choices/0/delta/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !reasoning.is_empty() {
+                    stream_bytes += reasoning.len();
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(&AiProgress {
+                            elapsed_secs: started.elapsed().as_secs(),
+                            output_bytes: stream_bytes,
+                            chunk: reasoning.to_string(),
+                        });
+                    }
+                }
+                if !delta.is_empty() {
+                    accumulated.push_str(delta);
+                    stream_bytes += delta.len();
+                    if let Some(cb) = progress.as_deref_mut() {
+                        cb(&AiProgress {
+                            elapsed_secs: started.elapsed().as_secs(),
+                            output_bytes: stream_bytes,
+                            chunk: delta.to_string(),
+                        });
+                    }
+                }
+            }
+        } else {
+            raw_fallback.push_str(&line);
+            raw_fallback.push('\n');
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed to wait for curl: {e}"))?;
+    let stderr = stderr_handle.join().unwrap_or_default().trim().to_string();
+
+    if let Some(err) = api_error {
+        return Err(err);
+    }
+    if !status.success() && accumulated.is_empty() && raw_fallback.trim().is_empty() {
         return Err(format!("AI request failed: {stderr}"));
     }
 
-    let resp_text = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&resp_text)
-        .map_err(|e| format!("Invalid JSON from AI API: {e} — {}", truncate_for_log(&resp_text, 300)))?;
+    if saw_sse {
+        if !accumulated.is_empty() {
+            return Ok(accumulated);
+        }
+        return Err(format!(
+            "AI API returned an empty stream response{}",
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {stderr}")
+            }
+        ));
+    }
+
+    // Fallback: endpoint ignored `stream: true` and returned standard JSON
+    let resp_text = raw_fallback.trim();
+    let json: serde_json::Value = serde_json::from_str(resp_text).map_err(|e| {
+        format!(
+            "Invalid JSON from AI API: {e} — {}",
+            truncate_for_log(resp_text, 300)
+        )
+    })?;
     if let Some(err) = json.get("error") {
         let msg = err
             .get("message")
@@ -3009,18 +3286,39 @@ fn call_openai_compatible_api(
             .unwrap_or_else(|| err.to_string());
         return Err(format!("AI API error: {msg}"));
     }
-
-    json.pointer("/choices/0/message/content")
+    let content = json
+        .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| format!("Unexpected AI response: {}", truncate_for_log(&resp_text, 300)))
+        .ok_or_else(|| {
+            format!(
+                "Unexpected AI response: {}",
+                truncate_for_log(resp_text, 300)
+            )
+        })?;
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&AiProgress {
+            elapsed_secs: started.elapsed().as_secs(),
+            output_bytes: content.len(),
+            chunk: content.clone(),
+        });
+    }
+    Ok(content)
 }
 
 fn call_anthropic_api(
     config: &AiCommitConfig,
     system_prompt: &str,
     user_prompt: &str,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&AiProgress {
+            elapsed_secs: 0,
+            output_bytes: 0,
+            chunk: String::new(),
+        });
+    }
     let base = config.base_url.trim().trim_end_matches('/');
     let base = if base.is_empty() {
         "https://api.anthropic.com"
@@ -3043,7 +3341,7 @@ fn call_anthropic_api(
 
     let body = serde_json::json!({
         "model": config.model.trim(),
-        "max_tokens": 512,
+        "max_tokens": 4096,
         "system": system_prompt,
         "messages": [
             { "role": "user", "content": user_prompt }

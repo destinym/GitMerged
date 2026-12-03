@@ -236,6 +236,7 @@ export function GitLogView({
     req
       .then((list) => {
         if (cancelled) return;
+        setLogError(null);
         setFiles(list);
         if (list.length > 0) {
           setSelectedFile(list[0]);

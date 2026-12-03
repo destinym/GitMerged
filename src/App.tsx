@@ -57,6 +57,7 @@ import {
   loadActiveTemplateId,
   loadAiConfig,
   loadCommitTemplates,
+  loadEnabledSkillPaths,
   loadPrTemplate,
   saveActiveTemplateId,
   saveAiConfig,
@@ -318,11 +319,17 @@ export function App() {
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [globalAiSettingsOpen, setGlobalAiSettingsOpen] = useState(false);
   const [aiConfig, setAiConfig] = useState(loadAiConfig);
+  const [enabledSkillsCount, setEnabledSkillsCount] = useState<number>(() =>
+    loadEnabledSkillPaths().length
+  );
   const aiSummary = getAiConfigSummary(aiConfig);
   const canUseSkills = supportsSkills(aiConfig);
 
   useEffect(() => {
-    const sync = () => setAiConfig(loadAiConfig());
+    const sync = () => {
+      setAiConfig(loadAiConfig());
+      setEnabledSkillsCount(loadEnabledSkillPaths().length);
+    };
     window.addEventListener(AI_CONFIG_CHANGED_EVENT, sync);
     return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, sync);
   }, []);
@@ -958,12 +965,18 @@ export function App() {
     const progressChannel = prAiProgress.start();
     try {
       const prTpl = loadPrTemplate().trim();
-      const prSkill = supportsSkills(cfg) ? await resolvePrSkillPath(repo.path) : null;
+      const enabledSkills = supportsSkills(cfg) ? loadEnabledSkillPaths(cfg) : [];
+      const skillPaths =
+        enabledSkills.length > 0
+          ? enabledSkills
+          : supportsSkills(cfg)
+            ? ((await resolvePrSkillPath(repo.path)) ? [await resolvePrSkillPath(repo.path) as string] : [])
+            : [];
       const md = await invoke<string>("ai_generate_pr_cmd", {
         repoPath: repo.path,
         targetBranch,
         prTemplate: prTpl ? prTpl : null,
-        skillPaths: prSkill ? [prSkill] : [],
+        skillPaths,
         config: cfg,
         progress: progressChannel,
       });
@@ -1660,7 +1673,9 @@ export function App() {
                 )}
               </div>
               <button
-                className="lang-btn has-tooltip tooltip-right"
+                className={`lang-btn ai-engine-btn has-tooltip tooltip-right ${
+                  aiSummary.configured ? "is-on" : ""
+                }`}
                 onClick={() => setGlobalAiSettingsOpen(true)}
                 data-tooltip={
                   aiSummary.configured
@@ -1673,14 +1688,19 @@ export function App() {
                 <span>{aiSummary.configured ? aiSummary.label : "AI"}</span>
               </button>
               <button
-                className="lang-btn has-tooltip tooltip-right"
+                className={`lang-btn skills-trigger-btn has-tooltip tooltip-right ${
+                  canUseSkills && enabledSkillsCount > 0 ? "is-on" : ""
+                }`}
                 disabled={!canUseSkills}
                 onClick={() => setSkillModalOpen(true)}
-                data-tooltip={canUseSkills ? t("skills.title") : t("skills.cliOnlyTooltip")}
+                data-tooltip={canUseSkills ? t("skills.title") : t("ai.notConfigured")}
                 style={{ marginRight: "6px" }}
               >
                 <Zap size={12} />
                 <span>{t("skills.btn")}</span>
+                {canUseSkills && enabledSkillsCount > 0 && (
+                  <span className="skills-count-badge">{enabledSkillsCount}</span>
+                )}
               </button>
               <div className="autofetch-wrap" onClick={(e) => e.stopPropagation()}>
                 <button
@@ -1759,6 +1779,7 @@ export function App() {
             <div className="tab-body">
               {activeTab === "log" && (
                 <GitLogView
+                  key={repo.path}
                   repoPath={repo.path}
                   branches={repo.branches}
                   refreshToken={refreshToken}
@@ -1776,6 +1797,7 @@ export function App() {
 
               {activeTab === "commit" && (
                 <CommitView
+                  key={repo.path}
                   repoPath={repo.path}
                   stashesCount={repo.stashesCount}
                   aheadCount={repo.aheadCount}
@@ -1796,6 +1818,7 @@ export function App() {
 
               {activeTab === "compare" && compareBranch && (
                 <BranchCompareView
+                  key={`${repo.path}::${compareBranch}`}
                   repoPath={repo.path}
                   targetBranch={compareBranch}
                   isMerging={repo.isMerging}

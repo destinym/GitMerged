@@ -27,6 +27,7 @@ import {
   AI_CONFIG_CHANGED_EVENT,
   isAiConfigured,
   loadAiConfig,
+  loadEnabledSkillPaths,
   loadPrTemplate,
   supportsSkills,
 } from "./AiSettingsModal";
@@ -86,12 +87,17 @@ export function BranchCompareView({
     const progressChannel = aiProgress.start();
     try {
       const prTpl = loadPrTemplate().trim();
-      const prSkill = supportsSkills(cfg) ? await resolvePrSkillPath(repoPath) : null;
+      const enabledSkills = supportsSkills(cfg) ? loadEnabledSkillPaths(cfg) : [];
+      const fallbackPrSkill =
+        enabledSkills.length === 0 && supportsSkills(cfg)
+          ? await resolvePrSkillPath(repoPath)
+          : null;
       const md = await invoke<string>("ai_generate_pr_cmd", {
         repoPath,
         targetBranch,
         prTemplate: prTpl ? prTpl : null,
-        skillPaths: prSkill ? [prSkill] : [],
+        skillPaths:
+          enabledSkills.length > 0 ? enabledSkills : fallbackPrSkill ? [fallbackPrSkill] : [],
         config: cfg,
         progress: progressChannel,
       });
