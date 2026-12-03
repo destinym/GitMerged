@@ -64,8 +64,11 @@ import { useI18n } from "../i18n";
 interface CommitViewProps {
   repoPath: string;
   stashesCount: number;
+  aheadCount: number;
+  pushing: boolean;
   refreshToken: number;
   disabled: boolean;
+  onPush: () => Promise<void>;
   onRepoUpdated: (repo: RepoInfo, notice?: string) => void;
   onMergeResult: (result: MergeResult) => Promise<void>;
   onError: (err: string) => void;
@@ -74,8 +77,11 @@ interface CommitViewProps {
 export function CommitView({
   repoPath,
   stashesCount,
+  aheadCount,
+  pushing,
   refreshToken,
   disabled,
+  onPush,
   onRepoUpdated,
   onMergeResult,
   onError,
@@ -470,7 +476,8 @@ export function CommitView({
 
   const selectedCount = changes.filter((c) => checkedPaths.has(c.path)).length;
   const canCommit =
-    (selectedCount > 0 || amend) && message.trim().length > 0 && submitting === null;
+    (selectedCount > 0 || amend) && message.trim().length > 0 && submitting === null && !pushing;
+  const showPushOnly = !canCommit && aheadCount > 0 && submitting === null;
 
   return (
     <div className="commit-workspace">
@@ -725,7 +732,7 @@ export function CommitView({
               />
               <div className="commit-actions">
                 <button
-                  className="btn btn-primary"
+                  className={`btn ${showPushOnly ? "" : "btn-primary"}`}
                   disabled={!canCommit}
                   onClick={() => handleCommit(false)}
                 >
@@ -738,18 +745,35 @@ export function CommitView({
                     ? t("commit.committing")
                     : t("commit.commitBtn", { count: selectedCount })}
                 </button>
-                <button
-                  className="btn"
-                  disabled={!canCommit}
-                  onClick={() => handleCommit(true)}
-                >
-                  {submitting === "push" ? (
-                    <RefreshCw size={13} className="spin" />
-                  ) : (
-                    <Upload size={13} />
-                  )}
-                  {submitting === "push" ? t("commit.pushing") : t("commit.commitPushBtn")}
-                </button>
+                {showPushOnly ? (
+                  <button
+                    className="btn btn-primary"
+                    disabled={pushing || disabled}
+                    onClick={() => void onPush()}
+                  >
+                    {pushing ? (
+                      <RefreshCw size={13} className="spin" />
+                    ) : (
+                      <Upload size={13} />
+                    )}
+                    {pushing
+                      ? t("commit.pushOnlyPushing")
+                      : t("commit.pushBtn", { count: aheadCount })}
+                  </button>
+                ) : (
+                  <button
+                    className="btn"
+                    disabled={!canCommit}
+                    onClick={() => handleCommit(true)}
+                  >
+                    {submitting === "push" ? (
+                      <RefreshCw size={13} className="spin" />
+                    ) : (
+                      <Upload size={13} />
+                    )}
+                    {submitting === "push" ? t("commit.pushing") : t("commit.commitPushBtn")}
+                  </button>
+                )}
               </div>
             </div>
           </>

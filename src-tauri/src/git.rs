@@ -1942,8 +1942,115 @@ pub fn ai_review_changes(
         format!("{skill_block}\n\n=== Pre-Commit Diff (Repo: {repo_path}) ===\n{diff_text}")
     };
 
-    let raw = invoke_ai_model(config, Some(repo_path), &system_prompt, &user_prompt, progress)?;
+    let effective_config = if !skill_block.is_empty() && config.provider == "cli" {
+        let mut cloned = config.clone();
+        cloned.cli_command = ensure_noninteractive_skill_permissions(&config.cli_command);
+        cloned
+    } else {
+        config.clone()
+    };
+
+    let raw = invoke_ai_model(
+        &effective_config,
+        Some(repo_path),
+        &system_prompt,
+        &user_prompt,
+        progress,
+    )?;
     Ok(raw.trim().to_string())
+}
+
+fn build_pr_skill_instructions_block(skill_paths: &[String]) -> String {
+    let mut seen = HashSet::new();
+    let mut blocks = Vec::new();
+    for raw in skill_paths {
+        let p = raw.trim();
+        if p.is_empty() || !seen.insert(p.to_string()) {
+            continue;
+        }
+        let path_obj = Path::new(p);
+        let dir_path = path_obj.parent();
+        let skill_dir = dir_path
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        // If this is a multi-skill bundle (e.g. rdm-skills-plus/SKILL.md) with a dedicated
+        // PR sub-skill under `skills/`, inline the PR sub-skill directly so the model does not
+        // waste round-trips reading it or running unrelated bundle instructions.
+        let pr_subskill = dir_path.and_then(|d| {
+            let sub_dir = d.join("skills");
+            let entries = fs::read_dir(&sub_dir).ok()?;
+            let mut candidates: Vec<std::path::PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|fp| {
+                    fp.is_file()
+                        && fp
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| {
+                                let lower = n.to_lowercase();
+                                lower.ends_with(".md")
+                                    && (lower.contains("create-pr")
+                                        || lower.contains("pull-request")
+                                        || lower.ends_with("-pr.md")
+                                        || lower == "pr.md")
+                            })
+                            .unwrap_or(false)
+                })
+                .collect();
+            candidates.sort();
+            candidates.into_iter().next()
+        });
+
+        let target_path = pr_subskill.as_deref().unwrap_or(path_obj);
+        let Ok(content) = fs::read_to_string(target_path) else {
+            continue;
+        };
+        let fallback_name = dir_path
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill");
+        let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
+        blocks.push(format!(
+            "=== Agent PR Skill: {skill_name} ===\n\
+             Skill Directory: {skill_dir}\n\
+             Skill File: {}\n\n\
+             {}",
+            target_path.to_string_lossy(),
+            content.trim()
+        ));
+    }
+    blocks.join("\n\n")
+}
+
+fn clean_ai_pr_output(raw: &str) -> String {
+    let mut text = raw.trim().to_string();
+    // Strip wrapping markdown code fence if the entire reply was fenced
+    if text.starts_with("```") {
+        if let Some(first_nl) = text.find('\n') {
+            let inner = &text[first_nl + 1..];
+            if let Some(stripped) = inner.trim_end().strip_suffix("```") {
+                text = stripped.trim().to_string();
+            }
+        }
+    }
+    // Strip any leading narration/preamble lines before the first `# ` PR title heading
+    let lines: Vec<&str> = text.lines().collect();
+    if let Some(first_non_empty) = lines.iter().position(|l| !l.trim().is_empty()) {
+        if !lines[first_non_empty].trim_start().starts_with('#') {
+            if let Some(h1_idx) = lines
+                .iter()
+                .enumerate()
+                .skip(first_non_empty + 1)
+                .take(12)
+                .find(|(_, l)| l.trim_start().starts_with("# "))
+                .map(|(i, _)| i)
+            {
+                return lines[h1_idx..].join("\n").trim().to_string();
+            }
+        }
+    }
+    text
 }
 
 pub fn ai_generate_pr(
@@ -1958,7 +2065,7 @@ pub fn ai_generate_pr(
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".to_string());
     let skill_block = if config.provider == "cli" && !skill_paths.is_empty() {
-        build_skill_instructions_block(skill_paths)
+        build_pr_skill_instructions_block(skill_paths)
     } else {
         String::new()
     };
@@ -1972,7 +2079,11 @@ pub fn ai_generate_pr(
     let patch_raw = run_git_optional(repo_path, &["diff", "--unified=1", &format!("{target_branch}...HEAD")]);
     let patch: String = patch_raw.chars().take(12_000).collect();
 
-    // Priority: 1) user-configured PR template (file path or inline markdown), 2) repo template
+    // Priority:
+    // 1) User-configured PR template (explicitly set in AI Settings)
+    // 2) Attached Agent PR Skill template (e.g. rdm-skills-plus/skills/rdm-create-pr.md)
+    // 3) Repository's .github/PULL_REQUEST_TEMPLATE.md (only when no Skill is attached)
+    // 4) Built-in default structure
     let user_tpl = pr_template_override
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -1994,7 +2105,7 @@ pub fn ai_generate_pr(
             raw.to_string()
         });
 
-    let pr_template = user_tpl.or_else(|| {
+    let repo_tpl = if user_tpl.is_none() && skill_block.is_empty() {
         [
             ".github/PULL_REQUEST_TEMPLATE.md",
             ".github/pull_request_template.md",
@@ -2002,21 +2113,27 @@ pub fn ai_generate_pr(
         ]
         .iter()
         .find_map(|rel| fs::read_to_string(Path::new(repo_path).join(rel)).ok())
-    });
+    } else {
+        None
+    };
 
     let lang_rule = if config.language == "en" {
         "Write the Pull Request title and description in concise English Markdown."
     } else {
         "请使用简洁、结构化的中文 Markdown 撰写 PR 标题与正文。"
     };
-    let tpl_rule = match pr_template {
-        Some(tpl) => format!("\nFollow this repository's PR template:\n---\n{tpl}\n---\n"),
-        None => "\nInclude: `# PR 标题`, `## 变更背景与摘要`, `## 主要改动`, `## 测试验证`, `## 风险与注意事项`.\n".to_string(),
+    let tpl_rule = match (user_tpl, !skill_block.is_empty(), repo_tpl) {
+        (Some(tpl), _, _) => format!("\nFollow this PR template:\n---\n{tpl}\n---\n"),
+        (None, true, _) => "\nStrictly follow the PR Markdown template and section headings defined in the attached Agent PR Skill below (starting with `# <PR Title>` on the very first line, followed by the exact sections from the skill template such as `## PR摘要`, `## 背景`, `## 方案`, `## 实现要点`, `## 改动文件`, `## 测试方案`, etc.). Ignore any `.github/pull_request_template.md` in the repository.\n".to_string(),
+        (None, false, Some(tpl)) => format!("\nFollow this repository's PR template:\n---\n{tpl}\n---\n"),
+        (None, false, None) => "\nInclude: `# PR 标题`, `## 变更背景与摘要`, `## 主要改动`, `## 测试验证`, `## 风险与注意事项`.\n".to_string(),
     };
     let skill_rule = if skill_block.is_empty() {
-        ""
+        " Do NOT call any tools or run shell commands. Output ONLY the final PR Markdown starting with `# <PR Title>` on the first line."
     } else {
-        " Follow the attached Agent Skill instructions for PR formatting and task/ticket links. You MAY run read-only lookup tools/scripts defined by the skill, but do NOT create the PR remotely or push; output ONLY the final PR Markdown."
+        " The PR skill template AND all git commits/diff/stat are ALREADY provided below. \
+         Do NOT call any tools, do NOT read files, do NOT run shell commands (`prepare-pr`, `git fetch`, `git push`, `create-pr`, etc.), and do NOT ask for y/n confirmation or write any preamble/narration. \
+         Respond in a single turn with ONLY the final PR Markdown, starting immediately with `# <PR Title>` on line 1."
     };
     let system_prompt = format!(
         "You are an expert engineer authoring a Pull Request description from `{current_branch}` into `{target_branch}`.{skill_rule} {lang_rule}{tpl_rule}"
@@ -2031,7 +2148,240 @@ pub fn ai_generate_pr(
     };
 
     let raw = invoke_ai_model(config, Some(repo_path), &system_prompt, &user_prompt, progress)?;
-    Ok(raw.trim().to_string())
+    Ok(clean_ai_pr_output(&raw))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillPrSubmitResult {
+    pub output: String,
+    pub pr_url: Option<String>,
+}
+
+fn extract_pr_url(text: &str) -> Option<String> {
+    let mut first_url: Option<String> = None;
+    for token in text.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '.' | '。' | '，' | '）' | '】'
+            )
+        });
+        // Handle markdown link syntax like [title](https://...)
+        let candidate = if let Some(idx) = cleaned.find("http://").or_else(|| cleaned.find("https://")) {
+            let slice = &cleaned[idx..];
+            slice
+                .split(|c: char| matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
+                .next()
+                .unwrap_or(slice)
+        } else {
+            continue;
+        };
+        if !(candidate.starts_with("https://") || candidate.starts_with("http://")) {
+            continue;
+        }
+        let lower = candidate.to_lowercase();
+        if lower.contains("/merge_requests/")
+            || lower.contains("/pull/")
+            || lower.contains("/pulls/")
+            || lower.contains("/pr/")
+        {
+            return Some(candidate.to_string());
+        }
+        if first_url.is_none() {
+            first_url = Some(candidate.to_string());
+        }
+    }
+    first_url
+}
+
+pub fn ai_submit_pr_via_skill(
+    repo_path: &str,
+    target_branch: &str,
+    pr_title: &str,
+    pr_body: &str,
+    skill_path: &str,
+    config: &AiCommitConfig,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<SkillPrSubmitResult, String> {
+    let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+    let target = target_branch
+        .trim()
+        .strip_prefix("origin/")
+        .unwrap_or(target_branch.trim());
+    let title = pr_title.trim();
+    if title.is_empty() {
+        return Err("PR title cannot be empty.".to_string());
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let desc_path = std::env::temp_dir().join(format!("gitmerged-pr-desc-{ts}.md"));
+    fs::write(&desc_path, pr_body)
+        .map_err(|e| format!("Failed to write temporary PR description file: {e}"))?;
+    let desc_path_str = desc_path.to_string_lossy().to_string();
+
+    // Fast deterministic path for skills bundling `scripts/rdm_api.py` (e.g. rdm-skills-plus):
+    // avoids 20-40s of LLM tool-call round trips by running `git push` + `rdm_api.py create-pr` directly.
+    let rdm_script = Path::new(skill_path)
+        .parent()
+        .map(|d| d.join("scripts").join("rdm_api.py"))
+        .filter(|p| p.is_file());
+    if let Some(script_path) = rdm_script {
+        let supports_create_pr = fs::read_to_string(&script_path)
+            .map(|s| s.contains("create-pr"))
+            .unwrap_or(false);
+        if supports_create_pr {
+            let started = std::time::Instant::now();
+            let mut emit = |msg: &str| {
+                if let Some(cb) = progress.as_deref_mut() {
+                    cb(&AiProgress {
+                        elapsed_secs: started.elapsed().as_secs(),
+                        output_bytes: msg.len(),
+                        chunk: format!("{msg}\n"),
+                    });
+                }
+            };
+
+            emit(&format!("Pushing branch `{current_branch}` to origin..."));
+            if let Err(e) = run_git(repo_path, &["push", "-u", "origin", &current_branch]) {
+                let _ = fs::remove_file(&desc_path);
+                return Err(format!("git push origin {current_branch} failed: {e}"));
+            }
+
+            emit(&format!(
+                "Creating PR ({current_branch} -> {target}) via {}...",
+                script_path.display()
+            ));
+            let py_out = Command::new("python3")
+                .arg(&script_path)
+                .arg("create-pr")
+                .arg("--source")
+                .arg(&current_branch)
+                .arg("--target")
+                .arg(target)
+                .arg("--title")
+                .arg(title)
+                .arg("--desc-file")
+                .arg(&desc_path_str)
+                .current_dir(repo_path)
+                .output();
+
+            let _ = fs::remove_file(&desc_path);
+
+            let out = py_out.map_err(|e| format!("Failed to execute python3 rdm_api.py: {e}"))?;
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&stdout) {
+                if let Some(err_msg) = val.get("error").and_then(|v| v.as_str()) {
+                    let detail = val
+                        .get("detail")
+                        .and_then(|v| v.as_str())
+                        .map(|d| format!("\n{d}"))
+                        .unwrap_or_default();
+                    return Err(format!("{err_msg}{detail}"));
+                }
+                let pr_url = val
+                    .get("web_url")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let iid = val
+                    .get("iid")
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                let created_title = val
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(title);
+                let mut lines = vec![format!("PR 创建成功：{created_title}")];
+                if !iid.is_empty() {
+                    lines.push(format!("编号：!{iid} ({current_branch} → {target})"));
+                }
+                if let Some(ref u) = pr_url {
+                    lines.push(format!("链接：{u}"));
+                }
+                return Ok(SkillPrSubmitResult {
+                    output: lines.join("\n"),
+                    pr_url,
+                });
+            }
+
+            if !out.status.success() {
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                return Err(format!("rdm_api.py create-pr failed: {msg}"));
+            }
+            let combined = if stdout.is_empty() { stderr } else { stdout };
+            let pr_url = extract_pr_url(&combined);
+            return Ok(SkillPrSubmitResult {
+                output: combined,
+                pr_url,
+            });
+        }
+    }
+
+    if config.provider != "cli" {
+        let _ = fs::remove_file(&desc_path);
+        return Err(
+            "Submitting PR via Skill requires a local system CLI provider (e.g. claude, agy, codex, opencode)."
+                .to_string(),
+        );
+    }
+
+    let skill_block = build_pr_skill_instructions_block(&[skill_path.to_string()]);
+    if skill_block.is_empty() {
+        let _ = fs::remove_file(&desc_path);
+        return Err(format!("Failed to load Agent Skill at `{skill_path}`."));
+    }
+
+    let lang_rule = if config.language == "en" {
+        "Respond concisely in English with the submission result and PR URL."
+    } else {
+        "请用简洁中文汇报提交结果，并明确给出创建成功的 PR 链接。"
+    };
+
+    let system_prompt = format!(
+        "You are an expert engineer executing Pull Request creation via the attached Agent Skill. \
+         The user has ALREADY reviewed and explicitly confirmed the PR title, description, source branch, and target branch below. \
+         Do NOT stop to ask for y/n/e confirmation. \
+         Follow the skill's PR creation workflow (pushing `{current_branch}` to origin if needed, and calling the skill's PR creation script with `--desc-file \"{desc_path_str}\"`). \
+         Use the exact title, source branch, target branch, and description file provided. \
+         If creation succeeds, include the full PR URL in your final response. If it fails, report the exact error clearly. {lang_rule}"
+    );
+
+    let user_prompt = format!(
+        "{skill_block}\n\n\
+         === Confirmed Pull Request Parameters ===\n\
+         Repo Path: {repo_path}\n\
+         Source Branch: {current_branch}\n\
+         Target Branch: {target}\n\
+         PR Title: {title}\n\
+         PR Description File: {desc_path_str}\n\n\
+         === PR Description Preview ===\n\
+         {pr_body}"
+    );
+
+    let mut effective_config = config.clone();
+    effective_config.cli_command = ensure_noninteractive_skill_permissions(&config.cli_command);
+
+    let raw_result = invoke_ai_model(
+        &effective_config,
+        Some(repo_path),
+        &system_prompt,
+        &user_prompt,
+        progress,
+    );
+
+    let _ = fs::remove_file(&desc_path);
+
+    let raw = raw_result?;
+    let output = raw.trim().to_string();
+    let pr_url = extract_pr_url(&output);
+    Ok(SkillPrSubmitResult { output, pr_url })
 }
 
 fn parse_skill_frontmatter(content: &str, fallback_name: &str) -> (String, String) {

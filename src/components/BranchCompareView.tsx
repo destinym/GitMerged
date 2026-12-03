@@ -27,11 +27,10 @@ import {
   AI_CONFIG_CHANGED_EVENT,
   isAiConfigured,
   loadAiConfig,
-  loadDefaultSkillPath,
   loadPrTemplate,
   supportsSkills,
 } from "./AiSettingsModal";
-import { AiOutputModal, SkillRunnerModal } from "./SkillRunnerModal";
+import { AiOutputModal, SkillRunnerModal, resolvePrSkillPath } from "./SkillRunnerModal";
 import { ResizeHandle, usePersistedSize } from "./ResizeHandle";
 import { useI18n } from "../i18n";
 
@@ -87,12 +86,12 @@ export function BranchCompareView({
     const progressChannel = aiProgress.start();
     try {
       const prTpl = loadPrTemplate().trim();
-      const defaultSkill = supportsSkills(cfg) ? loadDefaultSkillPath() : null;
+      const prSkill = supportsSkills(cfg) ? await resolvePrSkillPath(repoPath) : null;
       const md = await invoke<string>("ai_generate_pr_cmd", {
         repoPath,
         targetBranch,
         prTemplate: prTpl ? prTpl : null,
-        skillPaths: defaultSkill ? [defaultSkill] : [],
+        skillPaths: prSkill ? [prSkill] : [],
         config: cfg,
         progress: progressChannel,
       });
@@ -384,6 +383,7 @@ export function BranchCompareView({
           progress={aiProgress.progress}
           loadingLabel={t("ai.prGenerating")}
           onCreatePr={(prTitle, prBody) => void handleOpenCreatePr(prTitle, prBody)}
+          skillPrContext={{ repoPath, targetBranch }}
           onClose={() => setPrOutput(null)}
         />
       )}

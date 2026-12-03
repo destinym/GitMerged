@@ -10,6 +10,7 @@ use tauri::Emitter;
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
     abort_merge, abort_rebase, ai_generate_pr, ai_resolve_conflict, ai_review_changes,
+    ai_submit_pr_via_skill,
     build_create_pr_url, cancel_active_ai_cli, checkout_branch, cherry_pick_commit, commit_changes, compare_branches, compare_commits,
     complete_merge, continue_rebase, create_branch, create_tag, delete_branch, delete_tag,
     discard_file_changes, discover_skills, detect_local_ai_clis, fetch_repo,
@@ -23,7 +24,7 @@ use git::{
     stash_drop, stash_save, test_ai_connection, AiCommitConfig, AiCommitGenResult,
     AiConflictResolution, AiProgress, BlameLine, BranchCompareData,
     ChangedFile, CommitEntry, CommitResult, DetectedCli, MergeResult, RebasePlanItem, ReflogEntry,
-    RepoInfo, SkillEntry, StashEntry, TagEntry, WorkingChangeEntry, WorktreeEntry,
+    RepoInfo, SkillEntry, SkillPrSubmitResult, StashEntry, TagEntry, WorkingChangeEntry, WorktreeEntry,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -624,6 +625,50 @@ fn open_create_pr_cmd(
 }
 
 #[tauri::command]
+fn open_external_url_cmd(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http/https URLs are supported.".to_string());
+    }
+    open_external_url(trimmed);
+    Ok(())
+}
+
+#[tauri::command]
+async fn ai_submit_pr_via_skill_cmd(
+    repo_path: String,
+    target_branch: String,
+    title: String,
+    body: String,
+    skill_path: String,
+    config: AiCommitConfig,
+    progress: Channel<AiProgress>,
+) -> Result<SkillPrSubmitResult, String> {
+    logger::info(
+        "cmd",
+        format!(
+            "ai_submit_pr_via_skill_cmd repo_path={repo_path} target={target_branch} skill_path={skill_path}"
+        ),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut on_progress = |p: &AiProgress| {
+            let _ = progress.send(p.clone());
+        };
+        ai_submit_pr_via_skill(
+            &repo_path,
+            &target_branch,
+            &title,
+            &body,
+            &skill_path,
+            &config,
+            Some(&mut on_progress),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
 async fn run_skill_cmd(
     repo_path: String,
     skill_path: String,
@@ -858,11 +903,13 @@ pub fn run() {
             ai_resolve_conflict_cmd,
             ai_review_changes_cmd,
             ai_generate_pr_cmd,
+            ai_submit_pr_via_skill_cmd,
             discover_skills_cmd,
             detect_ai_clis_cmd,
             cancel_ai_cli_cmd,
             test_ai_connection_cmd,
             open_create_pr_cmd,
+            open_external_url_cmd,
             run_skill_cmd,
             run_skill_in_terminal_cmd,
         ])

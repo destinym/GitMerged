@@ -119,6 +119,11 @@ export interface SkillEntry {
   source: string;
 }
 
+export interface SkillPrSubmitResult {
+  output: string;
+  prUrl: string | null;
+}
+
 export interface AiConflictResolution {
   resolvedCode: string;
   explanation: string;

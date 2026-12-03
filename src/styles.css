@@ -489,6 +489,33 @@ body,
   color: #ffb0b8;
 }
 
+.toast-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(102, 217, 131, 0.55);
+  background: rgba(73, 156, 84, 0.25);
+  color: #d6f5dc;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.toast-action-btn:hover {
+  background: rgba(73, 156, 84, 0.42);
+  border-color: rgba(102, 217, 131, 0.85);
+}
+
+.toast-action-btn svg {
+  margin-top: 0;
+}
+
 .toast-close {
   margin-left: auto;
   border: none;
@@ -2082,6 +2109,74 @@ body,
   font-weight: 600;
 }
 
+.pr-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.pr-trigger-btn {
+  border-color: rgba(53, 116, 240, 0.45);
+  background: rgba(53, 116, 240, 0.12);
+  color: var(--text-primary);
+}
+
+.pr-trigger-btn:hover:not(:disabled),
+.pr-trigger-btn.is-open {
+  border-color: rgba(53, 116, 240, 0.8);
+  background: rgba(53, 116, 240, 0.22);
+}
+
+.pr-trigger-btn svg:first-child {
+  color: #6ea8ff;
+}
+
+.pr-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  min-width: 248px;
+  z-index: 1200;
+  background: #2b2d30;
+  border: 1px solid #43454a;
+  border-radius: 7px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pr-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 6px;
+}
+
+.pr-target-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.pr-target-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.pr-target-select:focus {
+  border-color: var(--accent);
+}
+
 .icon-placeholder {
   opacity: 0;
 }
@@ -3134,12 +3229,38 @@ body,
 }
 
 :root[data-theme="light"] .autofetch-menu,
+:root[data-theme="light"] .pr-menu,
 :root[data-theme="light"] .repo-dropdown,
 :root[data-theme="light"] .context-menu,
 :root[data-theme="light"] .modal-card {
   background: #ffffff;
   border-color: #d0d7de;
   box-shadow: 0 10px 26px rgba(31, 35, 40, 0.15);
+}
+
+:root[data-theme="light"] .pr-trigger-btn {
+  background: rgba(9, 105, 218, 0.08);
+  border-color: rgba(9, 105, 218, 0.35);
+}
+
+:root[data-theme="light"] .pr-trigger-btn:hover:not(:disabled),
+:root[data-theme="light"] .pr-trigger-btn.is-open {
+  background: rgba(9, 105, 218, 0.15);
+  border-color: rgba(9, 105, 218, 0.65);
+}
+
+:root[data-theme="light"] .pr-trigger-btn svg:first-child {
+  color: #0969da;
+}
+
+:root[data-theme="light"] .toast-action-btn {
+  background: rgba(26, 127, 55, 0.14);
+  border-color: rgba(26, 127, 55, 0.45);
+  color: #116329;
+}
+
+:root[data-theme="light"] .toast-action-btn:hover {
+  background: rgba(26, 127, 55, 0.24);
 }
 
 :root[data-theme="light"] .tree-branch-row.is-main .tree-label {
@@ -3573,10 +3694,74 @@ body,
 }
 
 .ai-output-modal-body {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding: 0;
+}
+
+.ai-output-editor {
+  width: 100%;
+  flex: 1;
+  min-height: 360px;
+  margin: 0;
+  padding: 12px 14px;
+  border: none;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  box-sizing: border-box;
+}
+
+.skill-pr-status-banner {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.skill-pr-status-banner.is-error {
+  background: rgba(248, 81, 73, 0.1);
+  color: var(--danger, #f85149);
+}
+
+.skill-pr-status-banner.is-success {
+  background: rgba(63, 185, 80, 0.08);
+}
+
+.skill-pr-result-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.skill-pr-result-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--success, #3fb950);
+}
+
+.skill-pr-result-output {
+  margin: 0;
+  font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-secondary);
+  max-height: 140px;
+  overflow-y: auto;
 }
 
 .ai-output-pre {

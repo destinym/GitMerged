@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Play, RefreshCw, RotateCcw, Save, Sparkles, Terminal, X, Zap } from "lucide-react";
-import type { AiCommitConfig, SkillEntry } from "../types";
+import type { AiCommitConfig, SkillEntry, SkillPrSubmitResult } from "../types";
 import {
   AI_CONFIG_CHANGED_EVENT,
   DEFAULT_SKILL_PROMPT_TEMPLATE,
@@ -360,6 +360,10 @@ interface AiOutputModalProps {
   progress?: AiProgressState | null;
   loadingLabel?: string;
   onCreatePr?: (prTitle: string, prBody: string) => void;
+  skillPrContext?: {
+    repoPath: string;
+    targetBranch: string;
+  } | null;
   onClose: () => void;
 }
 
@@ -375,6 +379,26 @@ function splitPrTitleAndBody(markdown: string): { prTitle: string; prBody: strin
   return { prTitle: first.slice(0, 100), prBody: markdown.trim() };
 }
 
+export async function resolvePrSkillPath(repoPath: string): Promise<string | null> {
+  const def = loadDefaultSkillPath();
+  if (def) return def;
+  try {
+    const list = await invoke<SkillEntry[]>("discover_skills_cmd", {
+      repoPath,
+      extraDirs: loadExtraSkillDirs(),
+    });
+    if (list.length === 0) return null;
+    const preferred =
+      list.find((s) => s.name.toLowerCase().includes("rdm-skills-plus")) ??
+      list.find((s) => s.name.toLowerCase().includes("pr")) ??
+      list.find((s) => s.name.toLowerCase().includes("rdm")) ??
+      list[0];
+    return preferred.path;
+  } catch {
+    return null;
+  }
+}
+
 export function AiOutputModal({
   title,
   content,
@@ -382,10 +406,25 @@ export function AiOutputModal({
   progress = null,
   loadingLabel,
   onCreatePr,
+  skillPrContext = null,
   onClose,
 }: AiOutputModalProps) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
+  const [draft, setDraft] = useState(content);
+  const [submittingSkillPr, setSubmittingSkillPr] = useState(false);
+  const [skillPrResult, setSkillPrResult] = useState<SkillPrSubmitResult | null>(null);
+  const [skillPrError, setSkillPrError] = useState<string | null>(null);
+  const skillPrProgress = useAiProgress();
+
+  const canSubmitViaSkill = Boolean(skillPrContext && supportsSkills(loadAiConfig()));
+  const isPrMode = Boolean(onCreatePr || skillPrContext);
+
+  useEffect(() => {
+    setDraft(content);
+    setSkillPrResult(null);
+    setSkillPrError(null);
+  }, [content]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -395,11 +434,57 @@ export function AiOutputModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const effectiveContent = isPrMode ? draft : content;
+
   const handleCopy = async () => {
-    if (!content) return;
-    await navigator.clipboard.writeText(content);
+    if (!effectiveContent) return;
+    await navigator.clipboard.writeText(effectiveContent);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleSubmitViaSkill = async () => {
+    if (!skillPrContext || submittingSkillPr || !effectiveContent.trim()) return;
+    const cfg = loadAiConfig();
+    if (!isAiConfigured(cfg) || !supportsSkills(cfg)) {
+      setSkillPrError(t("ai.notConfigured"));
+      return;
+    }
+    const skillPath = await resolvePrSkillPath(skillPrContext.repoPath);
+    if (!skillPath) {
+      setSkillPrError(t("ai.skillPrNoSkill"));
+      return;
+    }
+    const { prTitle, prBody } = splitPrTitleAndBody(effectiveContent);
+    setSkillPrError(null);
+    setSkillPrResult(null);
+    setSubmittingSkillPr(true);
+    const channel = skillPrProgress.start();
+    try {
+      const res = await invoke<SkillPrSubmitResult>("ai_submit_pr_via_skill_cmd", {
+        repoPath: skillPrContext.repoPath,
+        targetBranch: skillPrContext.targetBranch,
+        title: prTitle,
+        body: prBody || effectiveContent,
+        skillPath,
+        config: cfg,
+        progress: channel,
+      });
+      setSkillPrResult(res);
+    } catch (e) {
+      setSkillPrError(String(e));
+    } finally {
+      skillPrProgress.stop();
+      setSubmittingSkillPr(false);
+    }
+  };
+
+  const handleOpenExternalUrl = async (url: string) => {
+    try {
+      await invoke("open_external_url_cmd", { url });
+    } catch (e) {
+      setSkillPrError(String(e));
+    }
   };
 
   return (
@@ -411,18 +496,33 @@ export function AiOutputModal({
             <span>{title}</span>
           </div>
           <div className="inline-btns">
-            {content && !loading && onCreatePr && (
+            {effectiveContent && !loading && canSubmitViaSkill && (
               <button
                 className="btn btn-sm btn-primary"
+                disabled={submittingSkillPr}
+                onClick={() => void handleSubmitViaSkill()}
+              >
+                {submittingSkillPr ? (
+                  <RefreshCw size={12} className="spin" />
+                ) : (
+                  <Zap size={12} />
+                )}{" "}
+                {submittingSkillPr ? t("ai.submittingPrViaSkill") : t("ai.submitPrViaSkill")}
+              </button>
+            )}
+            {effectiveContent && !loading && onCreatePr && (
+              <button
+                className={`btn btn-sm ${canSubmitViaSkill ? "" : "btn-primary"}`}
+                disabled={submittingSkillPr}
                 onClick={() => {
-                  const { prTitle, prBody } = splitPrTitleAndBody(content);
+                  const { prTitle, prBody } = splitPrTitleAndBody(effectiveContent);
                   onCreatePr(prTitle, prBody);
                 }}
               >
                 <ExternalLink size={12} /> {t("ai.openCreatePr")}
               </button>
             )}
-            {content && !loading && (
+            {effectiveContent && !loading && (
               <button className="btn btn-sm" onClick={() => void handleCopy()}>
                 {copied ? <Check size={12} /> : <Copy size={12} />}{" "}
                 {copied ? t("ai.copied") : t("ai.copyMarkdown")}
@@ -434,6 +534,37 @@ export function AiOutputModal({
           </div>
         </div>
         <div className="modal-body ai-output-modal-body">
+          {submittingSkillPr && skillPrProgress.progress && (
+            <div className="skill-pr-status-banner">
+              <AiProgressPanel
+                progress={skillPrProgress.progress}
+                label={t("ai.submittingPrViaSkill")}
+              />
+            </div>
+          )}
+          {skillPrError && (
+            <div className="skill-pr-status-banner is-error">
+              <span>{skillPrError}</span>
+            </div>
+          )}
+          {skillPrResult && (
+            <div className="skill-pr-status-banner is-success">
+              <div className="skill-pr-result-header">
+                <span className="skill-pr-result-title">
+                  <Check size={13} /> {t("ai.skillPrSuccess")}
+                </span>
+                {skillPrResult.prUrl && (
+                  <button
+                    className="btn btn-sm btn-primary"
+                    onClick={() => void handleOpenExternalUrl(skillPrResult.prUrl!)}
+                  >
+                    <ExternalLink size={12} /> {t("ai.skillPrOpenUrl")}
+                  </button>
+                )}
+              </div>
+              <pre className="skill-pr-result-output">{skillPrResult.output}</pre>
+            </div>
+          )}
           {loading ? (
             progress ? (
               <div className="ai-progress-modal-wrap">
@@ -444,6 +575,13 @@ export function AiOutputModal({
                 <RefreshCw size={16} className="spin" />
               </div>
             )
+          ) : isPrMode ? (
+            <textarea
+              className="ai-output-editor"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              spellCheck={false}
+            />
           ) : (
             <pre className="ai-output-pre full">{content}</pre>
           )}

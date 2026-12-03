@@ -10,6 +10,7 @@ import {
   GitMerge,
   GitCompareArrows,
   GitCommitHorizontal,
+  GitPullRequest,
   CloudDownload,
   ArrowDownLeft,
   ArrowUpRight,
@@ -29,6 +30,8 @@ import {
   FolderGit2,
   Settings,
   Zap,
+  Sparkles,
+  ExternalLink,
 } from "lucide-react";
 import type {
   BranchEntry,
@@ -44,14 +47,17 @@ import { BranchTree } from "./components/BranchTree";
 import { CommitView } from "./components/CommitView";
 import { StashTagsPanel } from "./components/StashTagsPanel";
 import { WorktreesPanel } from "./components/WorktreesPanel";
-import { SkillRunnerModal } from "./components/SkillRunnerModal";
+import { AiOutputModal, SkillRunnerModal, resolvePrSkillPath } from "./components/SkillRunnerModal";
+import { useAiProgress } from "./hooks/useAiProgress";
 import {
   AI_CONFIG_CHANGED_EVENT,
   AiSettingsModal,
   getAiConfigSummary,
+  isAiConfigured,
   loadActiveTemplateId,
   loadAiConfig,
   loadCommitTemplates,
+  loadPrTemplate,
   saveActiveTemplateId,
   saveAiConfig,
   saveCommitTemplates,
@@ -94,6 +100,49 @@ function saveAutoFetchMinutes(minutes: AutoFetchMinutes) {
   } catch {
     // ignore storage errors
   }
+}
+
+const DEFAULT_PR_TARGETS = [
+  "origin/main",
+  "origin/master",
+  "main",
+  "master",
+  "origin/develop",
+  "develop",
+  "origin/dev",
+  "dev",
+];
+
+function isDefaultMainBranch(branch: string): boolean {
+  const short = branch.replace(/^origin\//, "");
+  return short === "main" || short === "master" || short === "HEAD";
+}
+
+function getPrTargetBranches(repo: RepoInfo | null): string[] {
+  if (!repo) return [];
+  const current = repo.branch;
+  const currentRemote = `origin/${current}`;
+  const candidates = repo.branches
+    .map((b) => b.name)
+    .filter((name) => name !== current && name !== currentRemote && !name.endsWith("/HEAD"));
+  const unique = Array.from(new Set(candidates));
+  unique.sort((a, b) => {
+    const ia = DEFAULT_PR_TARGETS.indexOf(a);
+    const ib = DEFAULT_PR_TARGETS.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    const aRemote = a.startsWith("origin/");
+    const bRemote = b.startsWith("origin/");
+    if (aRemote !== bRemote) return aRemote ? -1 : 1;
+    return a.localeCompare(b);
+  });
+  return unique;
+}
+
+function getDefaultPrTargetBranch(repo: RepoInfo | null): string {
+  const candidates = getPrTargetBranches(repo);
+  return candidates[0] ?? "";
 }
 
 function hasRemoteStateChanged(prev: RepoInfo, next: RepoInfo): boolean {
@@ -260,6 +309,12 @@ export function App() {
   const [autoFetching, setAutoFetching] = useState(false);
   const [autoFetchMinutes, setAutoFetchMinutes] = useState<AutoFetchMinutes>(loadAutoFetchMinutes);
   const [autoFetchMenuOpen, setAutoFetchMenuOpen] = useState(false);
+  const [prMenuOpen, setPrMenuOpen] = useState(false);
+  const [prTargetBranch, setPrTargetBranch] = useState("");
+  const [generatingPr, setGeneratingPr] = useState(false);
+  const [prOutput, setPrOutput] = useState<string | null>(null);
+  const [prOutputTarget, setPrOutputTarget] = useState<string>("");
+  const prAiProgress = useAiProgress();
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [globalAiSettingsOpen, setGlobalAiSettingsOpen] = useState(false);
   const [aiConfig, setAiConfig] = useState(loadAiConfig);
@@ -286,14 +341,40 @@ export function App() {
   const [refreshToken, setRefreshToken] = useState(0);
 
   const [notice, setNotice] = useState<string | null>(null);
+  const [noticeAction, setNoticeAction] = useState<{
+    label: string;
+    onClick: () => void;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Auto-dismiss success notices after 4 seconds
+  // Sync default PR target branch when repo or current branch changes
+  const prTargetCandidates = getPrTargetBranches(repo);
   useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 4000);
+    if (!repo) {
+      setPrTargetBranch("");
+      return;
+    }
+    const candidates = getPrTargetBranches(repo);
+    setPrTargetBranch((prev) =>
+      prev && candidates.includes(prev) ? prev : (candidates[0] ?? "")
+    );
+  }, [repo?.path, repo?.branch, repo?.branches.length]);
+
+  // Auto-dismiss success notices (longer when an action button is attached)
+  useEffect(() => {
+    if (!notice) {
+      setNoticeAction(null);
+      return;
+    }
+    const timer = window.setTimeout(
+      () => {
+        setNotice(null);
+        setNoticeAction(null);
+      },
+      noticeAction ? 7500 : 4000
+    );
     return () => window.clearTimeout(timer);
-  }, [notice]);
+  }, [notice, noticeAction]);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -301,11 +382,12 @@ export function App() {
   } | null>(null);
 
   useEffect(() => {
-    if (!contextMenu && !repoMenuOpen && !autoFetchMenuOpen) return;
+    if (!contextMenu && !repoMenuOpen && !autoFetchMenuOpen && !prMenuOpen) return;
     const close = () => {
       setContextMenu(null);
       setRepoMenuOpen(false);
       setAutoFetchMenuOpen(false);
+      setPrMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
@@ -316,7 +398,7 @@ export function App() {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [contextMenu, repoMenuOpen, autoFetchMenuOpen]);
+  }, [contextMenu, repoMenuOpen, autoFetchMenuOpen, prMenuOpen]);
 
   const bumpRefresh = useCallback(() => setRefreshToken((n) => n + 1), []);
 
@@ -608,6 +690,20 @@ export function App() {
       console.info("[GitMerged] push result:", result.message);
       setRepo(result.repo);
       bumpRefresh();
+      const defaultTarget = getDefaultPrTargetBranch(result.repo);
+      if (defaultTarget && !isDefaultMainBranch(result.repo.branch)) {
+        setNoticeAction({
+          label: t("ai.createPrBtn"),
+          onClick: () => {
+            setNotice(null);
+            setNoticeAction(null);
+            setPrTargetBranch(defaultTarget);
+            setPrMenuOpen(true);
+          },
+        });
+      } else {
+        setNoticeAction(null);
+      }
       setNotice(result.message);
     } catch (e) {
       console.error("[GitMerged] push failed:", e);
@@ -829,6 +925,56 @@ export function App() {
     setNotice(null);
     setCompareBranch(branchName);
     setActiveTab("compare");
+  };
+
+  const handleOpenCreatePr = async (targetBranch: string, prTitle?: string, prBody?: string) => {
+    if (!repo || !targetBranch) return;
+    setError(null);
+    setPrMenuOpen(false);
+    try {
+      await invoke<string>("open_create_pr_cmd", {
+        repoPath: repo.path,
+        targetBranch,
+        title: prTitle ?? null,
+        body: prBody ?? null,
+      });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleQuickGeneratePr = async (targetBranch: string) => {
+    if (!repo || !targetBranch || generatingPr) return;
+    setPrMenuOpen(false);
+    const cfg = loadAiConfig();
+    if (!isAiConfigured(cfg)) {
+      setError(t("ai.notConfigured"));
+      return;
+    }
+    setError(null);
+    setGeneratingPr(true);
+    setPrOutputTarget(targetBranch);
+    setPrOutput("");
+    const progressChannel = prAiProgress.start();
+    try {
+      const prTpl = loadPrTemplate().trim();
+      const prSkill = supportsSkills(cfg) ? await resolvePrSkillPath(repo.path) : null;
+      const md = await invoke<string>("ai_generate_pr_cmd", {
+        repoPath: repo.path,
+        targetBranch,
+        prTemplate: prTpl ? prTpl : null,
+        skillPaths: prSkill ? [prSkill] : [],
+        config: cfg,
+        progress: progressChannel,
+      });
+      setPrOutput(md);
+    } catch (e) {
+      setPrOutput(null);
+      setError(String(e));
+    } finally {
+      prAiProgress.stop();
+      setGeneratingPr(false);
+    }
   };
 
   const handleMergeBranch = async (branchName: string) => {
@@ -1322,7 +1468,25 @@ export function App() {
               <div className="toast-item toast-ok">
                 <CheckCircle2 size={13} />
                 <span>{notice}</span>
-                <button className="toast-close" onClick={() => setNotice(null)}>
+                {noticeAction && (
+                  <button
+                    className="toast-action-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      noticeAction.onClick();
+                    }}
+                  >
+                    <GitPullRequest size={12} />
+                    <span>{noticeAction.label}</span>
+                  </button>
+                )}
+                <button
+                  className="toast-close"
+                  onClick={() => {
+                    setNotice(null);
+                    setNoticeAction(null);
+                  }}
+                >
                   ×
                 </button>
               </div>
@@ -1413,6 +1577,88 @@ export function App() {
                 </button>
               )}
               <div className="top-tabs-spacer" />
+              <div
+                className="pr-menu-wrap"
+                onClick={(e) => e.stopPropagation()}
+                style={{ marginRight: "6px" }}
+              >
+                <button
+                  className={`lang-btn pr-trigger-btn has-tooltip tooltip-right ${
+                    prMenuOpen ? "is-open" : ""
+                  }`}
+                  disabled={prTargetCandidates.length === 0}
+                  onClick={() => {
+                    setContextMenu(null);
+                    setRepoMenuOpen(false);
+                    setAutoFetchMenuOpen(false);
+                    setPrMenuOpen((v) => !v);
+                  }}
+                  data-tooltip={
+                    prTargetCandidates.length > 0
+                      ? t("pr.menuTooltip", {
+                          source: repo.branch,
+                          target: prTargetBranch || prTargetCandidates[0],
+                        })
+                      : t("pr.noTargetBranch")
+                  }
+                >
+                  <GitPullRequest size={12} />
+                  <span>{t("ai.createPrBtn")}</span>
+                  <ChevronDown size={11} className="muted-icon" />
+                </button>
+                {prMenuOpen && prTargetCandidates.length > 0 && (
+                  <div className="pr-menu">
+                    <div className="repo-dropdown-header">
+                      {t("pr.menuHeader", { source: repo.branch })}
+                    </div>
+                    <div className="pr-target-row">
+                      <label className="pr-target-label" htmlFor="pr-target-select">
+                        {t("pr.targetBranch")}
+                      </label>
+                      <select
+                        id="pr-target-select"
+                        className="pr-target-select"
+                        value={prTargetBranch}
+                        onChange={(e) => setPrTargetBranch(e.target.value)}
+                      >
+                        {prTargetCandidates.map((b) => (
+                          <option key={b} value={b}>
+                            {b}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="context-menu-sep" />
+                    <button
+                      className="context-menu-item primary"
+                      disabled={!prTargetBranch || generatingPr}
+                      onClick={() => void handleQuickGeneratePr(prTargetBranch)}
+                    >
+                      <Sparkles size={13} />
+                      <span>{t("pr.actionAiGenerate")}</span>
+                    </button>
+                    <button
+                      className="context-menu-item"
+                      disabled={!prTargetBranch}
+                      onClick={() => void handleOpenCreatePr(prTargetBranch)}
+                    >
+                      <ExternalLink size={13} />
+                      <span>{t("pr.actionOpenBrowser")}</span>
+                    </button>
+                    <button
+                      className="context-menu-item"
+                      disabled={!prTargetBranch}
+                      onClick={() => {
+                        setPrMenuOpen(false);
+                        handleCompareBranch(prTargetBranch);
+                      }}
+                    >
+                      <GitCompareArrows size={13} />
+                      <span>{t("pr.actionCompare")}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 className="lang-btn has-tooltip tooltip-right"
                 onClick={() => setGlobalAiSettingsOpen(true)}
@@ -1444,6 +1690,7 @@ export function App() {
                   onClick={() => {
                     setContextMenu(null);
                     setRepoMenuOpen(false);
+                    setPrMenuOpen(false);
                     setAutoFetchMenuOpen((v) => !v);
                   }}
                   data-tooltip={
@@ -1531,8 +1778,11 @@ export function App() {
                 <CommitView
                   repoPath={repo.path}
                   stashesCount={repo.stashesCount}
+                  aheadCount={repo.aheadCount}
+                  pushing={pushing}
                   refreshToken={refreshToken}
                   disabled={repo.isMerging || repo.isRebasing}
+                  onPush={() => handlePushBranch(false)}
                   onRepoUpdated={(nextRepo, msg) => {
                     setRepo(nextRepo);
                     setError(null);
@@ -1692,6 +1942,23 @@ export function App() {
               >
                 <GitCompareArrows size={13} />
                 <span>{t("menu.compareWith", { target: repo.branch })}</span>
+              </button>
+
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  const target = contextMenu.branch.name;
+                  setContextMenu(null);
+                  void handleOpenCreatePr(target);
+                }}
+              >
+                <GitPullRequest size={13} />
+                <span>
+                  {t("menu.createPrTo", {
+                    source: repo.branch,
+                    target: contextMenu.branch.name,
+                  })}
+                </span>
               </button>
 
               <div className="context-menu-sep" />
@@ -1876,6 +2143,25 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {prOutput !== null && (
+        <AiOutputModal
+          title={t("ai.prTitle")}
+          content={prOutput}
+          loading={generatingPr}
+          progress={prAiProgress.progress}
+          loadingLabel={t("ai.prGenerating")}
+          onCreatePr={(prTitle, prBody) =>
+            void handleOpenCreatePr(prOutputTarget, prTitle, prBody)
+          }
+          skillPrContext={
+            repo && prOutputTarget
+              ? { repoPath: repo.path, targetBranch: prOutputTarget }
+              : null
+          }
+          onClose={() => setPrOutput(null)}
+        />
       )}
 
       {repo && skillModalOpen && (
