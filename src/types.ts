@@ -104,6 +104,8 @@ export interface AiCommitGenResult {
   message: string;
   question: string;
   options: string[];
+  linkFormat?: string;
+  closeFormat?: string;
 }
 
 export interface CommitTemplate {

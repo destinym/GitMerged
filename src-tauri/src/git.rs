@@ -214,6 +214,10 @@ pub struct AiCommitGenResult {
     pub message: String,
     pub question: String,
     pub options: Vec<String>,
+    #[serde(default)]
+    pub link_format: String,
+    #[serde(default)]
+    pub close_format: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1733,11 +1737,24 @@ fn parse_commit_gen_json(raw: &str) -> Option<AiCommitGenResult> {
         })
         .unwrap_or_default();
 
+    let link_format = val
+        .get("linkFormat")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let close_format = val
+        .get("closeFormat")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
     Some(AiCommitGenResult {
         status: status.to_string(),
         message,
         question,
         options,
+        link_format,
+        close_format,
     })
 }
 
@@ -1910,16 +1927,17 @@ pub fn generate_ai_commit_message(
     } else {
         let interactive_rule = if answer_trimmed.is_some() {
             "The user has already answered your clarification question (see `User Clarification` below). \
-             Use their choice directly (even if they chose not to link a task), do NOT ask again, and output ONLY the final commit message text (no markdown fences, no preamble)."
+             Use their choice and any `[Task Action: ...]` instruction directly (if asked to close the task, append the skill's close marker such as `CLOSES: #<id>`; if asked to link only, do NOT add a close marker; if they chose not to link a task, omit task lines). \
+             Do NOT ask again, do NOT output any CLI confirmation menu (such as `y/yc/n/c`), and output ONLY the final commit message text (no markdown fences, no preamble)."
         } else {
             "Follow the attached Agent Skill instructions for commit formatting and task/ticket association. \
-             You MAY run read-only lookup tools/scripts defined by the skill (e.g. querying RDM/Jira tasks) to find candidate tasks, \
-             but do NOT run `git commit`, `git push`, or modify repository files.\n\
+             You MAY use pre-fetched task data or run read-only lookup tools/scripts defined by the skill to find candidate tasks, \
+             but do NOT run `git commit`, `git push`, modify repository files, or output any CLI confirmation menu (such as `是否确认提交？(y/yc/n/c)`).\n\
              IMPORTANT — Interactive Task Confirmation:\n\
              - If the skill requires associating a task/ticket AND you either find NO matching task, OR find MULTIPLE candidate tasks and cannot be 100% certain which one to link, do NOT guess. \
                Instead, output ONLY a single valid JSON object (no markdown fences) with this exact schema:\n\
-               {\"status\":\"needs_input\",\"question\":\"<concise question asking user to choose or enter a task ID>\",\"options\":[\"<candidate 1>\",\"<candidate 2>\",\"不关联任务\"],\"message\":\"<optional draft commit message without task ID>\"}\n\
-             - Otherwise (task is uniquely certain or no task association is needed), output ONLY the final commit message text (or {\"status\":\"ready\",\"message\":\"...\"})."
+               {\"status\":\"needs_input\",\"question\":\"<concise question asking user to choose or enter a task ID>\",\"options\":[\"<candidate 1>\",\"<candidate 2>\",\"不关联任务\"],\"message\":\"<COMPLETE ready-to-use commit message WITHOUT task trailer lines so the app can append the chosen task locally without calling AI again>\",\"linkFormat\":\"<skill link trailer template with {id}, e.g. RELEVANTS: {id} or Refs {id}>\",\"closeFormat\":\"<skill close trailer template with {id}, e.g. CLOSES: {id} or Closes {id}>\"}\n\
+             - Otherwise (task is uniquely certain or no task association is needed), output ONLY the final commit message text (or {\"status\":\"ready\",\"message\":\"...\"}) with no preamble or confirmation prompt."
         };
         let sys = format!(
             "You are an expert software engineer writing git commit messages. \
@@ -1959,8 +1977,22 @@ pub fn generate_ai_commit_message(
     )?;
 
     if !skill_block.is_empty() {
-        if let Some(parsed) = parse_commit_gen_json(&raw_reply) {
+        if let Some(mut parsed) = parse_commit_gen_json(&raw_reply) {
             if parsed.status == "needs_input" && !parsed.question.is_empty() {
+                if parsed.link_format.is_empty() {
+                    if skill_block.contains("RELEVANTS:") {
+                        parsed.link_format = "RELEVANTS: {id}".to_string();
+                    } else {
+                        parsed.link_format = "Refs {id}".to_string();
+                    }
+                }
+                if parsed.close_format.is_empty() {
+                    if skill_block.contains("CLOSES:") {
+                        parsed.close_format = "CLOSES: {id}".to_string();
+                    } else {
+                        parsed.close_format = "Closes {id}".to_string();
+                    }
+                }
                 return Ok(parsed);
             }
             if parsed.status == "ready" && !parsed.message.is_empty() {
@@ -1978,6 +2010,8 @@ pub fn generate_ai_commit_message(
         message: cleaned,
         question: String::new(),
         options: Vec::new(),
+        link_format: String::new(),
+        close_format: String::new(),
     })
 }
 

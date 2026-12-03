@@ -117,6 +117,7 @@ export function CommitView({
   const [skillRunnerPath, setSkillRunnerPath] = useState<string | null | undefined>(undefined);
   const [commitClarify, setCommitClarify] = useState<AiCommitGenResult | null>(null);
   const [clarifyAnswer, setClarifyAnswer] = useState("");
+  const [clarifyCloseTask, setClarifyCloseTask] = useState(false);
   const commitProgress = useAiProgress();
   const reviewProgress = useAiProgress();
 
@@ -218,9 +219,11 @@ export function CommitView({
       if (result.status === "needs_input") {
         setCommitClarify(result);
         setClarifyAnswer(result.options[0] ?? "");
+        setClarifyCloseTask(false);
       } else {
         setCommitClarify(null);
         setClarifyAnswer("");
+        setClarifyCloseTask(false);
         setMessage(result.message);
       }
     } catch (e) {
@@ -229,6 +232,76 @@ export function CommitView({
       commitProgress.stop();
       setGeneratingAi(false);
     }
+  };
+
+  const isNoTaskChoice = (raw: string) =>
+    /^(不关联|无关联|无需关联|no\s*task|none|skip)/i.test(raw.trim());
+
+  const tryApplyClarifyLocally = (
+    clarify: AiCommitGenResult,
+    rawAnswer: string,
+    closeTask: boolean
+  ): string | null => {
+    const draft = clarify.message.trim();
+    const ans = rawAnswer.trim();
+    if (!draft || !ans) return null;
+
+    // Strip any existing trailer lines from draft so we don't duplicate
+    const cleanedDraft = draft
+      .replace(/\n*(?:RELEVANTS|CLOSES)\s*:[^\n]*/gi, "")
+      .trimEnd();
+
+    if (isNoTaskChoice(ans)) {
+      return cleanedDraft;
+    }
+
+    // Match task IDs like #2006-1528, 2006-1528, #123, PROJ-123
+    const match = ans.match(/(#[\w-]+|\b[A-Z][A-Z0-9]+-\d+\b|\b\d+-\d+\b)/);
+    if (!match) {
+      // Free-form instruction/note -> let AI rewrite
+      return null;
+    }
+
+    let taskId = match[1];
+    const linkFmt = (clarify.linkFormat || "RELEVANTS: {id}").trim();
+    const closeFmt = (clarify.closeFormat || "CLOSES: {id}").trim();
+
+    // Ensure `#` prefix for numeric/RDM IDs when template doesn't already include `#{id}`
+    if (!taskId.startsWith("#") && /^\d+(?:-\d+)?$/.test(taskId) && !linkFmt.includes("#{id}")) {
+      taskId = `#${taskId}`;
+    } else if (taskId.startsWith("#") && linkFmt.includes("#{id}")) {
+      taskId = taskId.slice(1);
+    }
+
+    const linkLine = linkFmt.replace(/\{id\}/g, taskId);
+    const closeLine = closeFmt.replace(/\{id\}/g, taskId);
+
+    if (closeTask) {
+      // RDM requires RELEVANTS + CLOSES; GitHub/GitLab only needs Closes #id
+      const isRdmStyle = /^RELEVANTS:/i.test(linkLine) && /^CLOSES:/i.test(closeLine);
+      const trailer = isRdmStyle ? `${linkLine}\n${closeLine}` : closeLine;
+      return `${cleanedDraft}\n\n${trailer}`;
+    }
+    return `${cleanedDraft}\n\n${linkLine}`;
+  };
+
+  const handleConfirmClarify = () => {
+    if (!commitClarify || !clarifyAnswer.trim() || generatingAi) return;
+    const localResult = tryApplyClarifyLocally(commitClarify, clarifyAnswer, clarifyCloseTask);
+    if (localResult !== null) {
+      setMessage(localResult);
+      setCommitClarify(null);
+      setClarifyAnswer("");
+      setClarifyCloseTask(false);
+      return;
+    }
+    const raw = clarifyAnswer.trim();
+    const finalAns = isNoTaskChoice(raw)
+      ? raw
+      : clarifyCloseTask
+        ? `${raw}\n[Task Action: Close this task (use the skill's task-closing syntax, e.g. CLOSES / Closes)]`
+        : `${raw}\n[Task Action: Link only, do NOT close this task (use link-only syntax, do NOT add a close marker)]`;
+    void handleGenerateAiCommit(finalAns);
   };
 
   const handleOpenCommitInTerminal = async () => {
@@ -1030,7 +1103,7 @@ export function CommitView({
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && clarifyAnswer.trim() && !generatingAi) {
                       e.preventDefault();
-                      void handleGenerateAiCommit(clarifyAnswer);
+                      handleConfirmClarify();
                     }
                     if (e.key === "Escape" && !generatingAi) {
                       setCommitClarify(null);
@@ -1038,6 +1111,32 @@ export function CommitView({
                   }}
                 />
               </label>
+
+              {clarifyAnswer.trim() && !isNoTaskChoice(clarifyAnswer) && (
+                <div className="modal-field">
+                  <span className="modal-label">{t("ai.clarifyTaskActionLabel")}</span>
+                  <div className="ai-provider-segmented" role="radiogroup">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!clarifyCloseTask}
+                      className={`ai-provider-seg-btn ${!clarifyCloseTask ? "is-active" : ""}`}
+                      onClick={() => setClarifyCloseTask(false)}
+                    >
+                      <span>{t("ai.clarifyKeepOpen")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={clarifyCloseTask}
+                      className={`ai-provider-seg-btn ${clarifyCloseTask ? "is-active" : ""}`}
+                      onClick={() => setClarifyCloseTask(true)}
+                    >
+                      <span>{t("ai.clarifyCloseTask")}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <AiProgressPanel
                 progress={commitProgress.progress}
@@ -1069,10 +1168,14 @@ export function CommitView({
               <button
                 className="btn btn-sm btn-primary"
                 disabled={generatingAi || !clarifyAnswer.trim()}
-                onClick={() => void handleGenerateAiCommit(clarifyAnswer)}
+                onClick={handleConfirmClarify}
               >
                 {generatingAi ? <RefreshCw size={12} className="spin" /> : <Sparkles size={12} />}{" "}
-                {generatingAi ? t("ai.generating") : t("ai.clarifyContinue")}
+                {generatingAi
+                  ? t("ai.generating")
+                  : tryApplyClarifyLocally(commitClarify, clarifyAnswer, clarifyCloseTask) !== null
+                    ? t("ai.clarifyApply")
+                    : t("ai.clarifyContinue")}
               </button>
             </div>
           </div>
