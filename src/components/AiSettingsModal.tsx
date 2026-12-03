@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Check, FileText, FolderOpen, Play, Plus, RefreshCw, RotateCcw, Sparkles, Star, Trash2, X, Zap } from "lucide-react";
+import { Check, FileText, FolderOpen, Play, Plus, RefreshCw, RotateCcw, Sparkles, Square, Star, Terminal, Trash2, X, Zap } from "lucide-react";
 import type { AiCommitConfig, AiProvider, CommitTemplate, SkillEntry } from "../types";
 import { useI18n } from "../i18n";
 
@@ -12,6 +12,42 @@ const PR_TEMPLATE_KEY = "gitmerged.prTemplate";
 const ENABLED_SKILLS_KEY = "gitmerged.enabledSkillPaths";
 const DEFAULT_SKILL_KEY = "gitmerged.defaultSkillPath";
 const EXTRA_SKILL_DIRS_KEY = "gitmerged.extraSkillDirs";
+const SKILL_PROMPT_TEMPLATE_KEY = "gitmerged.skillPromptTemplate";
+
+export const DEFAULT_SKILL_PROMPT_TEMPLATE = `You must follow the Agent Skill instructions below to complete the user's request.
+Skill Name: {skill_name}
+Skill Directory: {skill_dir} (resolve any relative script/reference paths in the skill from this directory)
+
+=== Skill Instructions ({skill_path}) ===
+{skill_content}
+
+=== Git Context ===
+{git_context}
+
+=== User Instruction ===
+{instruction}`;
+
+export function loadSkillPromptTemplate(): string {
+  try {
+    const saved = localStorage.getItem(SKILL_PROMPT_TEMPLATE_KEY);
+    if (saved !== null && saved.trim().length > 0) return saved;
+  } catch {
+    // ignore
+  }
+  return DEFAULT_SKILL_PROMPT_TEMPLATE;
+}
+
+export function saveSkillPromptTemplate(value: string) {
+  try {
+    if (value.trim().length === 0 || value === DEFAULT_SKILL_PROMPT_TEMPLATE) {
+      localStorage.removeItem(SKILL_PROMPT_TEMPLATE_KEY);
+    } else {
+      localStorage.setItem(SKILL_PROMPT_TEMPLATE_KEY, value);
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export function loadPrTemplate(): string {
   try {
@@ -243,7 +279,7 @@ interface AiSettingsModalProps {
   onClose: () => void;
 }
 
-const PRESETS: Array<{ label: string; patch: Partial<AiCommitConfig> }> = [
+const OPENAI_PRESETS: Array<{ label: string; patch: Partial<AiCommitConfig> }> = [
   {
     label: "OpenAI",
     patch: { provider: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
@@ -264,25 +300,16 @@ const PRESETS: Array<{ label: string; patch: Partial<AiCommitConfig> }> = [
     label: "Ollama (本地)",
     patch: { provider: "openai", baseUrl: "http://localhost:11434/v1", model: "qwen2.5-coder:7b", apiKey: "" },
   },
+];
+
+const ANTHROPIC_PRESETS: Array<{ label: string; patch: Partial<AiCommitConfig> }> = [
   {
-    label: "Claude API",
+    label: "Claude Haiku 4.5",
     patch: { provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-haiku-4-5" },
   },
   {
-    label: "Antigravity CLI",
-    patch: { provider: "cli", cliCommand: "agy -p" },
-  },
-  {
-    label: "Claude CLI",
-    patch: { provider: "cli", cliCommand: "claude -p" },
-  },
-  {
-    label: "OpenCode CLI",
-    patch: { provider: "cli", cliCommand: "opencode run --pure" },
-  },
-  {
-    label: "Codex CLI",
-    patch: { provider: "cli", cliCommand: "codex exec -" },
+    label: "Claude Sonnet 4.5",
+    patch: { provider: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-5" },
   },
 ];
 
@@ -307,6 +334,7 @@ export function AiSettingsModal({
   const [loadingSkills, setLoadingSkills] = useState(false);
   const [defaultSkillPath, setDefaultSkillPath] = useState<string | null>(loadDefaultSkillPath);
   const [prTemplate, setPrTemplate] = useState<string>(loadPrTemplate);
+  const [skillPromptTemplate, setSkillPromptTemplate] = useState<string>(loadSkillPromptTemplate);
   const [extraDirsText, setExtraDirsText] = useState<string>(() =>
     loadExtraSkillDirs().join("\n")
   );
@@ -316,10 +344,8 @@ export function AiSettingsModal({
   const cliBinOf = (cmd: string) => cmd.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
   const isPresetSelected = (patch: Partial<AiCommitConfig>) => {
     if (patch.provider !== draft.provider) return false;
-    if (patch.provider === "cli") {
-      const target = (patch.cliCommand ?? "").trim();
-      const cur = draft.cliCommand.trim();
-      return cur === target || (cliBinOf(cur) !== "" && cliBinOf(cur) === cliBinOf(target));
+    if (patch.provider === "anthropic") {
+      return (patch.model ?? "").trim() === draft.model.trim();
     }
     return (patch.baseUrl ?? "").trim() === draft.baseUrl.trim();
   };
@@ -328,9 +354,56 @@ export function AiSettingsModal({
     return cur === cli.command || (cliBinOf(cur) !== "" && cliBinOf(cur) === cliBinOf(cli.command));
   };
 
+  const handleSwitchProvider = (nextProvider: AiProvider) => {
+    setTestResult(null);
+    setDraft((prev) => {
+      if (nextProvider === "anthropic") {
+        const isAnthropicUrl = prev.baseUrl.includes("anthropic");
+        return {
+          ...prev,
+          provider: "anthropic",
+          baseUrl: isAnthropicUrl ? prev.baseUrl : "https://api.anthropic.com",
+          model: prev.model.startsWith("claude") ? prev.model : "claude-haiku-4-5",
+        };
+      }
+      if (nextProvider === "openai") {
+        const isAnthropicUrl = prev.baseUrl.includes("anthropic");
+        return {
+          ...prev,
+          provider: "openai",
+          baseUrl: isAnthropicUrl || !prev.baseUrl.trim() ? "https://api.openai.com/v1" : prev.baseUrl,
+          model: prev.model.startsWith("claude") || !prev.model.trim() ? "gpt-4o-mini" : prev.model,
+        };
+      }
+      // Switching to local CLI: if current cliCommand isn't installed, pick the first installed CLI
+      const curBin = cliBinOf(prev.cliCommand);
+      const curMatch = detectedClis.find((c) => cliBinOf(c.command) === curBin);
+      const firstAvailable = detectedClis.find((c) => c.available);
+      const nextCmd =
+        curMatch && !curMatch.available && firstAvailable
+          ? firstAvailable.command
+          : prev.cliCommand || firstAvailable?.command || "claude -p";
+      return {
+        ...prev,
+        provider: "cli",
+        cliCommand: nextCmd,
+      };
+    });
+  };
+
   const handlePrTemplateChange = (val: string) => {
     setPrTemplate(val);
     savePrTemplate(val);
+  };
+
+  const handleSkillPromptTemplateChange = (val: string) => {
+    setSkillPromptTemplate(val);
+    saveSkillPromptTemplate(val);
+  };
+
+  const handleResetSkillPromptTemplate = () => {
+    setSkillPromptTemplate(DEFAULT_SKILL_PROMPT_TEMPLATE);
+    saveSkillPromptTemplate(DEFAULT_SKILL_PROMPT_TEMPLATE);
   };
 
   const handlePickPrTemplateFile = async () => {
@@ -492,72 +565,96 @@ export function AiSettingsModal({
         {tab === "ai" ? (
           <>
             <div className="modal-body ai-settings-body">
-              <div className="ai-preset-row">
-                <span className="modal-label">{t("ai.quickPresets")}</span>
-                <div className="ai-preset-chips">
-                  {PRESETS.map((p) => {
-                    const selected = isPresetSelected(p.patch);
-                    return (
-                      <button
-                        key={p.label}
-                        className={`btn-tiny ${selected ? "ai-chip-selected" : ""}`}
-                        onClick={() => setDraft((prev) => ({ ...prev, ...p.patch }))}
-                      >
-                        {selected && <Check size={10} />}
-                        {p.label}
-                      </button>
-                    );
-                  })}
+              <div className="modal-field">
+                <span className="modal-label">{t("ai.providerLabel")}</span>
+                <div className="ai-provider-segmented" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={draft.provider === "cli"}
+                    className={`ai-provider-seg-btn ${draft.provider === "cli" ? "is-active" : ""}`}
+                    onClick={() => handleSwitchProvider("cli")}
+                  >
+                    <Terminal size={12} />
+                    <span>{t("ai.providerTabCli")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={draft.provider === "openai"}
+                    className={`ai-provider-seg-btn ${draft.provider === "openai" ? "is-active" : ""}`}
+                    onClick={() => handleSwitchProvider("openai")}
+                  >
+                    <Sparkles size={12} />
+                    <span>{t("ai.providerTabOpenai")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={draft.provider === "anthropic"}
+                    className={`ai-provider-seg-btn ${draft.provider === "anthropic" ? "is-active" : ""}`}
+                    onClick={() => handleSwitchProvider("anthropic")}
+                  >
+                    <Sparkles size={12} />
+                    <span>{t("ai.providerTabAnthropic")}</span>
+                  </button>
                 </div>
               </div>
-
-              <label className="modal-field">
-                <span className="modal-label">{t("ai.providerLabel")}</span>
-                <select
-                  className="modal-input"
-                  value={draft.provider}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, provider: e.target.value as AiProvider }))
-                  }
-                >
-                  <option value="openai">{t("ai.providerOpenai")}</option>
-                  <option value="anthropic">{t("ai.providerAnthropic")}</option>
-                  <option value="cli">{t("ai.providerCli")}</option>
-                </select>
-              </label>
 
               {draft.provider === "cli" ? (
                 <>
                   {detectedClis.length > 0 && (
-                    <div className="ai-preset-chips">
-                      {detectedClis.map((cli) => {
-                        const selected = isCliSelected(cli);
-                        return (
-                          <button
-                            key={cli.id}
-                            className={`btn-tiny ${selected ? "ai-chip-selected" : ""}`}
-                            style={{
-                              opacity: cli.available || selected ? 1 : 0.45,
-                              borderColor: selected
-                                ? undefined
-                                : cli.available
-                                  ? "rgba(89, 204, 116, 0.45)"
-                                  : undefined,
-                            }}
-                            onClick={() =>
-                              setDraft((prev) => ({ ...prev, cliCommand: cli.command }))
-                            }
-                            title={
-                              cli.available
-                                ? `${cli.label} (installed)`
-                                : `${cli.label} (not found in PATH)`
-                            }
-                          >
-                            {selected ? <Check size={10} /> : cli.available ? "● " : "○ "}
-                            {cli.label}
-                          </button>
-                        );
-                      })}
+                    <div className="ai-preset-row">
+                      <span className="modal-label">{t("ai.detectedClis")}</span>
+                      <div className="ai-preset-chips">
+                        {detectedClis.map((cli) => {
+                          const selected = isCliSelected(cli);
+                          return (
+                            <button
+                              key={cli.id}
+                              type="button"
+                              className={`btn-tiny ${selected ? "ai-chip-selected" : ""} ${
+                                !cli.available ? "ai-chip-unavailable" : ""
+                              }`}
+                              style={{
+                                borderColor: selected
+                                  ? undefined
+                                  : cli.available
+                                    ? "rgba(89, 204, 116, 0.45)"
+                                    : undefined,
+                              }}
+                              onClick={() => {
+                                setTestResult(null);
+                                setDraft((prev) => ({ ...prev, cliCommand: cli.command }));
+                              }}
+                              title={
+                                cli.available
+                                  ? `${cli.label} (installed)`
+                                  : `${cli.label} (not found in PATH)`
+                              }
+                            >
+                              <span
+                                className={`cli-status-dot ${cli.available ? "is-on" : "is-off"}`}
+                              >
+                                {cli.available ? "●" : "○"}
+                              </span>
+                              <span>{cli.label}</span>
+                              {selected && <Check size={10} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {(() => {
+                        const matched = detectedClis.find((c) => isCliSelected(c));
+                        if (matched && !matched.available) {
+                          return (
+                            <div className="skill-error-box">
+                              {t("ai.cliNotInstalled", { bin: cliBinOf(matched.command) })}
+                            </div>
+                          );
+                        }
+                        return null;
+                      })()}
                     </div>
                   )}
                   <label className="modal-field">
@@ -565,9 +662,10 @@ export function AiSettingsModal({
                     <input
                       className="modal-input"
                       value={draft.cliCommand}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, cliCommand: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        setTestResult(null);
+                        setDraft((prev) => ({ ...prev, cliCommand: e.target.value }));
+                      }}
                       placeholder="claude -p / opencode run / codex exec -"
                     />
                   </label>
@@ -599,15 +697,44 @@ export function AiSettingsModal({
                 </>
               ) : (
                 <>
+                  <div className="ai-preset-row">
+                    <span className="modal-label">{t("ai.quickPresets")}</span>
+                    <div className="ai-preset-chips">
+                      {(draft.provider === "anthropic" ? ANTHROPIC_PRESETS : OPENAI_PRESETS).map(
+                        (p) => {
+                          const selected = isPresetSelected(p.patch);
+                          return (
+                            <button
+                              key={p.label}
+                              type="button"
+                              className={`btn-tiny ${selected ? "ai-chip-selected" : ""}`}
+                              onClick={() => {
+                                setTestResult(null);
+                                setDraft((prev) => ({ ...prev, ...p.patch }));
+                              }}
+                            >
+                              {selected && <Check size={10} />}
+                              {p.label}
+                            </button>
+                          );
+                        }
+                      )}
+                    </div>
+                  </div>
                   <label className="modal-field">
                     <span className="modal-label">{t("ai.baseUrl")}</span>
                     <input
                       className="modal-input"
                       value={draft.baseUrl}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, baseUrl: e.target.value }))
+                      onChange={(e) => {
+                        setTestResult(null);
+                        setDraft((prev) => ({ ...prev, baseUrl: e.target.value }));
+                      }}
+                      placeholder={
+                        draft.provider === "anthropic"
+                          ? "https://api.anthropic.com"
+                          : "https://api.openai.com/v1"
                       }
-                      placeholder="https://api.openai.com/v1"
                     />
                   </label>
                   <label className="modal-field">
@@ -616,9 +743,10 @@ export function AiSettingsModal({
                       className="modal-input"
                       type="password"
                       value={draft.apiKey}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, apiKey: e.target.value }))
-                      }
+                      onChange={(e) => {
+                        setTestResult(null);
+                        setDraft((prev) => ({ ...prev, apiKey: e.target.value }));
+                      }}
                       placeholder="sk-..."
                     />
                   </label>
@@ -627,10 +755,13 @@ export function AiSettingsModal({
                     <input
                       className="modal-input"
                       value={draft.model}
-                      onChange={(e) =>
-                        setDraft((prev) => ({ ...prev, model: e.target.value }))
+                      onChange={(e) => {
+                        setTestResult(null);
+                        setDraft((prev) => ({ ...prev, model: e.target.value }));
+                      }}
+                      placeholder={
+                        draft.provider === "anthropic" ? "claude-haiku-4-5" : "gpt-4o-mini"
                       }
-                      placeholder="gpt-4o-mini"
                     />
                   </label>
                 </>
@@ -673,15 +804,25 @@ export function AiSettingsModal({
               )}
             </div>
             <div className="modal-footer">
-              <button
-                className="btn btn-sm"
-                disabled={testing}
-                onClick={() => void handleTestConnection()}
-                style={{ marginRight: "auto" }}
-              >
-                {testing ? <RefreshCw size={12} className="spin" /> : <Play size={12} />}{" "}
-                {testing ? t("ai.testing") : t("ai.testBtn")}
-              </button>
+              <div className="inline-btns" style={{ marginRight: "auto" }}>
+                <button
+                  className="btn btn-sm"
+                  disabled={testing}
+                  onClick={() => void handleTestConnection()}
+                >
+                  {testing ? <RefreshCw size={12} className="spin" /> : <Play size={12} />}{" "}
+                  {testing ? t("ai.testing") : t("ai.testBtn")}
+                </button>
+                {testing && draft.provider === "cli" && (
+                  <button
+                    className="btn btn-sm btn-tiny-danger"
+                    onClick={() => void invoke<number>("cancel_ai_cli_cmd")}
+                    title={t("ai.stopHint")}
+                  >
+                    <Square size={10} fill="currentColor" /> {t("ai.stopBtn")}
+                  </button>
+                )}
+              </div>
               <button className="btn btn-sm" onClick={onClose}>
                 {t("branch.cancel")}
               </button>
@@ -843,6 +984,26 @@ export function AiSettingsModal({
                       );
                     })
                   )}
+                </div>
+
+                <div className="tpl-add-box">
+                  <div className="tpl-card-head">
+                    <span className="modal-label">{t("skills.promptTemplateTitle")}</span>
+                    <button
+                      className="btn-tiny"
+                      disabled={skillPromptTemplate === DEFAULT_SKILL_PROMPT_TEMPLATE}
+                      onClick={handleResetSkillPromptTemplate}
+                    >
+                      <RotateCcw size={10} /> {t("skills.promptTemplateReset")}
+                    </button>
+                  </div>
+                  <div className="skill-vars-hint">{t("skills.promptTemplateVars")}</div>
+                  <textarea
+                    className="modal-input ai-textarea"
+                    rows={8}
+                    value={skillPromptTemplate}
+                    onChange={(e) => handleSkillPromptTemplateChange(e.target.value)}
+                  />
                 </div>
 
                 <div className="tpl-add-box">

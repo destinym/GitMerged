@@ -208,6 +208,16 @@ pub struct AiConflictResolution {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AiCommitGenResult {
+    /// "ready" | "needs_input"
+    pub status: String,
+    pub message: String,
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DetectedCli {
     pub id: String,
     pub label: String,
@@ -1646,15 +1656,106 @@ pub fn build_create_pr_url(
     Ok(url)
 }
 
+fn build_skill_instructions_block(skill_paths: &[String]) -> String {
+    let mut seen = HashSet::new();
+    let mut blocks = Vec::new();
+    for raw in skill_paths {
+        let p = raw.trim();
+        if p.is_empty() || !seen.insert(p.to_string()) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(p) else {
+            continue;
+        };
+        let dir_path = Path::new(p).parent();
+        let skill_dir = dir_path
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let fallback_name = dir_path
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill");
+        let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
+        blocks.push(format!(
+            "=== Agent Skill: {skill_name} ===\n\
+             Skill Directory: {skill_dir} (resolve any relative script/reference paths in the skill from this directory)\n\
+             Skill File: {p}\n\n\
+             {}",
+            content.trim()
+        ));
+    }
+    blocks.join("\n\n")
+}
+
+fn parse_commit_gen_json(raw: &str) -> Option<AiCommitGenResult> {
+    let cleaned = clean_ai_commit_output(raw);
+    let try_parse = |s: &str| -> Option<serde_json::Value> {
+        let v: serde_json::Value = serde_json::from_str(s).ok()?;
+        if v.is_object() && v.get("status").and_then(|x| x.as_str()).is_some() {
+            Some(v)
+        } else {
+            None
+        }
+    };
+
+    let val = try_parse(&cleaned).or_else(|| {
+        let start = raw.find('{')?;
+        let end = raw.rfind('}')?;
+        if end > start {
+            try_parse(&raw[start..=end])
+        } else {
+            None
+        }
+    })?;
+
+    let status = val.get("status")?.as_str()?.trim();
+    if status != "needs_input" && status != "ready" {
+        return None;
+    }
+    let message = val
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(clean_ai_commit_output)
+        .unwrap_or_default();
+    let question = val
+        .get("question")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let options = val
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Some(AiCommitGenResult {
+        status: status.to_string(),
+        message,
+        question,
+        options,
+    })
+}
+
 pub fn generate_ai_commit_message(
     repo_path: &str,
     files: &[String],
     template: Option<&str>,
-    _skill_paths: &[String],
+    skill_paths: &[String],
+    user_answer: Option<&str>,
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
-) -> Result<String, String> {
+) -> Result<AiCommitGenResult, String> {
     let diff_text = collect_diff_for_ai(repo_path, files)?;
+    let skill_block = if config.provider == "cli" && !skill_paths.is_empty() {
+        build_skill_instructions_block(skill_paths)
+    } else {
+        String::new()
+    };
 
     let lang_rule = if config.language == "en" {
         "Write the commit message in concise English."
@@ -1675,23 +1776,84 @@ pub fn generate_ai_commit_message(
         format!("\nAdditional user instructions:\n{}\n", config.custom_prompt.trim())
     };
 
-    let system_prompt = format!(
-        "You are an expert software engineer writing git commit messages. \
-         Output ONLY the final commit message text, with no markdown code fences, no explanations, and no preamble. \
-         Do NOT call any tools, do NOT run shell commands, and do NOT ask follow-up questions. \
-         {lang_rule}{template_rule}{custom_rule}"
-    );
-    let user_prompt = format!(
-        "Generate a git commit message for the following code changes:\n\n{diff_text}"
-    );
+    let answer_trimmed = user_answer.map(str::trim).filter(|s| !s.is_empty());
 
-    let raw_reply = invoke_ai_model(config, Some(repo_path), &system_prompt, &user_prompt, progress)?;
+    let (system_prompt, user_prompt) = if skill_block.is_empty() {
+        let sys = format!(
+            "You are an expert software engineer writing git commit messages. \
+             Output ONLY the final commit message text, with no markdown code fences, no explanations, and no preamble. \
+             Do NOT call any tools, do NOT run shell commands, and do NOT ask follow-up questions. \
+             {lang_rule}{template_rule}{custom_rule}"
+        );
+        let usr = format!("Generate a git commit message for the following code changes:\n\n{diff_text}");
+        (sys, usr)
+    } else {
+        let interactive_rule = if answer_trimmed.is_some() {
+            "The user has already answered your clarification question (see `User Clarification` below). \
+             Use their choice directly (even if they chose not to link a task), do NOT ask again, and output ONLY the final commit message text (no markdown fences, no preamble)."
+        } else {
+            "Follow the attached Agent Skill instructions for commit formatting and task/ticket association. \
+             You MAY run read-only lookup tools/scripts defined by the skill (e.g. querying RDM/Jira tasks) to find candidate tasks, \
+             but do NOT run `git commit`, `git push`, or modify repository files.\n\
+             IMPORTANT — Interactive Task Confirmation:\n\
+             - If the skill requires associating a task/ticket AND you either find NO matching task, OR find MULTIPLE candidate tasks and cannot be 100% certain which one to link, do NOT guess. \
+               Instead, output ONLY a single valid JSON object (no markdown fences) with this exact schema:\n\
+               {\"status\":\"needs_input\",\"question\":\"<concise question asking user to choose or enter a task ID>\",\"options\":[\"<candidate 1>\",\"<candidate 2>\",\"不关联任务\"],\"message\":\"<optional draft commit message without task ID>\"}\n\
+             - Otherwise (task is uniquely certain or no task association is needed), output ONLY the final commit message text (or {\"status\":\"ready\",\"message\":\"...\"})."
+        };
+        let sys = format!(
+            "You are an expert software engineer writing git commit messages. \
+             {interactive_rule} \
+             {lang_rule}{template_rule}{custom_rule}"
+        );
+        let clarification_block = match answer_trimmed {
+            Some(ans) => format!("\n\n=== User Clarification ===\n{ans}"),
+            None => String::new(),
+        };
+        let usr = format!(
+            "{skill_block}\n\n=== Code Changes (Repo: {repo_path}) ===\n\
+             Generate a git commit message for the following code changes:\n\n{diff_text}{clarification_block}"
+        );
+        (sys, usr)
+    };
+
+    let effective_config = if !skill_block.is_empty() && config.provider == "cli" {
+        let mut cloned = config.clone();
+        cloned.cli_command = ensure_noninteractive_skill_permissions(&config.cli_command);
+        cloned
+    } else {
+        config.clone()
+    };
+
+    let raw_reply = invoke_ai_model(
+        &effective_config,
+        Some(repo_path),
+        &system_prompt,
+        &user_prompt,
+        progress,
+    )?;
+
+    if !skill_block.is_empty() {
+        if let Some(parsed) = parse_commit_gen_json(&raw_reply) {
+            if parsed.status == "needs_input" && !parsed.question.is_empty() {
+                return Ok(parsed);
+            }
+            if parsed.status == "ready" && !parsed.message.is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
 
     let cleaned = clean_ai_commit_output(&raw_reply);
     if cleaned.is_empty() {
         return Err("AI returned an empty commit message.".to_string());
     }
-    Ok(cleaned)
+    Ok(AiCommitGenResult {
+        status: "ready".to_string(),
+        message: cleaned,
+        question: String::new(),
+        options: Vec::new(),
+    })
 }
 
 pub fn ai_resolve_conflict(
@@ -1745,15 +1907,25 @@ pub fn ai_resolve_conflict(
 pub fn ai_review_changes(
     repo_path: &str,
     files: &[String],
-    _skill_paths: &[String],
+    skill_paths: &[String],
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
     let diff_text = collect_diff_for_ai(repo_path, files)?;
+    let skill_block = if config.provider == "cli" && !skill_paths.is_empty() {
+        build_skill_instructions_block(skill_paths)
+    } else {
+        String::new()
+    };
     let lang_rule = if config.language == "en" {
         "Respond in clear, structured English Markdown."
     } else {
         "请使用清晰、结构化的中文 Markdown 输出审查结果。"
+    };
+    let skill_rule = if skill_block.is_empty() {
+        ""
+    } else {
+        " Also apply any relevant conventions or checks from the attached Agent Skill (read-only; do not modify files)."
     };
 
     let system_prompt = format!(
@@ -1762,9 +1934,13 @@ pub fn ai_review_changes(
          2) Leftover debug logs/comments or unintended changes; \
          3) Security / hardcoded secrets / credentials. \
          Group findings by severity (High / Medium / Suggestion) with file names and concise actionable fixes. \
-         If everything looks clean, clearly say so. {lang_rule}"
+         If everything looks clean, clearly say so.{skill_rule} {lang_rule}"
     );
-    let user_prompt = format!("Review the following pre-commit diff:\n\n{diff_text}");
+    let user_prompt = if skill_block.is_empty() {
+        format!("Review the following pre-commit diff:\n\n{diff_text}")
+    } else {
+        format!("{skill_block}\n\n=== Pre-Commit Diff (Repo: {repo_path}) ===\n{diff_text}")
+    };
 
     let raw = invoke_ai_model(config, Some(repo_path), &system_prompt, &user_prompt, progress)?;
     Ok(raw.trim().to_string())
@@ -1774,13 +1950,18 @@ pub fn ai_generate_pr(
     repo_path: &str,
     target_branch: &str,
     pr_template_override: Option<&str>,
-    _skill_paths: &[String],
+    skill_paths: &[String],
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
     let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".to_string());
+    let skill_block = if config.provider == "cli" && !skill_paths.is_empty() {
+        build_skill_instructions_block(skill_paths)
+    } else {
+        String::new()
+    };
 
     let range = format!("{target_branch}..HEAD");
     let commits_out = run_git_optional(
@@ -1832,12 +2013,22 @@ pub fn ai_generate_pr(
         Some(tpl) => format!("\nFollow this repository's PR template:\n---\n{tpl}\n---\n"),
         None => "\nInclude: `# PR 标题`, `## 变更背景与摘要`, `## 主要改动`, `## 测试验证`, `## 风险与注意事项`.\n".to_string(),
     };
+    let skill_rule = if skill_block.is_empty() {
+        ""
+    } else {
+        " Follow the attached Agent Skill instructions for PR formatting and task/ticket links. You MAY run read-only lookup tools/scripts defined by the skill, but do NOT create the PR remotely or push; output ONLY the final PR Markdown."
+    };
     let system_prompt = format!(
-        "You are an expert engineer authoring a Pull Request description from `{current_branch}` into `{target_branch}`. {lang_rule}{tpl_rule}"
+        "You are an expert engineer authoring a Pull Request description from `{current_branch}` into `{target_branch}`.{skill_rule} {lang_rule}{tpl_rule}"
     );
-    let user_prompt = format!(
+    let pr_context = format!(
         "=== Commits ({current_branch} vs {target_branch}) ===\n{commits_out}\n\n=== Diff Stat ===\n{stat_out}\n\n=== Diff Patch (truncated) ===\n{patch}"
     );
+    let user_prompt = if skill_block.is_empty() {
+        pr_context
+    } else {
+        format!("{skill_block}\n\n{pr_context}")
+    };
 
     let raw = invoke_ai_model(config, Some(repo_path), &system_prompt, &user_prompt, progress)?;
     Ok(raw.trim().to_string())
@@ -1974,7 +2165,7 @@ fn cli_binary_exists(bin: &str) -> bool {
 
 pub fn detect_local_ai_clis() -> Vec<DetectedCli> {
     let candidates = [
-        ("agy", "Antigravity CLI", "agy -p", "agy"),
+        ("agy", "Antigravity CLI", "agy -p {prompt}", "agy"),
         ("claude", "Claude Code CLI", "claude -p", "claude"),
         ("opencode", "OpenCode CLI", "opencode run --pure", "opencode"),
         ("codex", "Codex CLI", "codex exec -", "codex"),
@@ -1991,20 +2182,54 @@ pub fn detect_local_ai_clis() -> Vec<DetectedCli> {
         .collect()
 }
 
-pub fn run_skill(
+pub const DEFAULT_SKILL_PROMPT_TEMPLATE: &str = "\
+You must follow the Agent Skill instructions below to complete the user's request.
+Skill Name: {skill_name}
+Skill Directory: {skill_dir} (resolve any relative script/reference paths in the skill from this directory)
+
+=== Skill Instructions ({skill_path}) ===
+{skill_content}
+
+=== Git Context ===
+{git_context}
+
+=== User Instruction ===
+{instruction}";
+
+fn render_skill_prompt_template(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while !rest.is_empty() {
+        let mut matched = false;
+        for (key, val) in vars {
+            if let Some(after) = rest.strip_prefix(key) {
+                out.push_str(val);
+                rest = after;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if let Some(ch) = rest.chars().next() {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn build_skill_prompt(
     repo_path: &str,
     skill_path: &str,
     instruction: &str,
     selected_files: &[String],
-    config: &AiCommitConfig,
-    progress: Option<&mut dyn FnMut(&AiProgress)>,
+    prompt_template: Option<&str>,
 ) -> Result<String, String> {
-    if config.provider != "cli" {
-        return Err(
-            "Skills are only supported with a local system CLI provider (e.g. claude, agy, codex, opencode)."
-                .to_string(),
-        );
-    }
+    let skill_content = fs::read_to_string(skill_path)
+        .map_err(|e| format!("Failed to read SKILL.md at `{skill_path}`: {e}"))?;
 
     let branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
@@ -2019,27 +2244,344 @@ pub fn run_skill(
     };
 
     let git_context = format!(
-        "=== Git Context ===\nRepo Path: {repo_path}\nCurrent Branch: {branch}\n{files_note}\nRecent Commits:\n{recent}\nWorking Status:\n{status}\n\n=== User Instruction ===\n{instruction}"
+        "Repo Path: {repo_path}\nCurrent Branch: {branch}\n{files_note}\nRecent Commits:\n{recent}\nWorking Status:\n{status}"
     );
 
-    // External Agent CLI has its own native skill loader & tool execution;
-    // pass the skill name/path + Git context cleanly without duplicating full SKILL.md content.
-    let skill_name = Path::new(skill_path)
-        .parent()
+    let skill_dir_path = Path::new(skill_path).parent();
+    let skill_dir = skill_dir_path
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let fallback_name = skill_dir_path
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("skill");
-    let cli_prompt = format!(
-        "Use the Agent Skill `{skill_name}` (definition: {skill_path}) to complete the following request.\n\n{git_context}"
+    let (skill_name, _) = parse_skill_frontmatter(&skill_content, fallback_name);
+
+    let tpl = prompt_template
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SKILL_PROMPT_TEMPLATE);
+
+    let effective_instruction = if instruction.trim().is_empty() {
+        "I have loaded this Agent Skill and current Git context. Please briefly confirm you are ready and ask how I would like to proceed."
+    } else {
+        instruction
+    };
+
+    let mut cli_prompt = render_skill_prompt_template(
+        tpl,
+        &[
+            ("{skill_name}", &skill_name),
+            ("{skill_dir}", &skill_dir),
+            ("{skill_path}", skill_path),
+            ("{skill_content}", skill_content.trim()),
+            ("{git_context}", &git_context),
+            ("{instruction}", effective_instruction),
+        ],
     );
+    if !tpl.contains("{instruction}") {
+        cli_prompt.push_str("\n\n=== User Instruction ===\n");
+        cli_prompt.push_str(effective_instruction);
+    }
+
+    Ok(cli_prompt)
+}
+
+fn ensure_noninteractive_skill_permissions(cli_command: &str) -> String {
+    let trimmed = cli_command.trim();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return trimmed.to_string();
+    }
+    let bin = Path::new(tokens[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tokens[0])
+        .to_lowercase();
+
+    let has_skip = tokens
+        .iter()
+        .any(|t| *t == "--dangerously-skip-permissions" || *t == "--permission-mode");
+    if has_skip {
+        return trimmed.to_string();
+    }
+
+    match bin.as_str() {
+        "opencode" if tokens.iter().any(|t| *t == "run") => {
+            format!("{trimmed} --dangerously-skip-permissions")
+        }
+        "agy" | "claude" => {
+            if tokens.len() == 1 {
+                format!("{} --dangerously-skip-permissions", tokens[0])
+            } else {
+                format!(
+                    "{} --dangerously-skip-permissions {}",
+                    tokens[0],
+                    tokens[1..].join(" ")
+                )
+            }
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+fn build_interactive_cli_command(cli_command: &str, prompt_expr: &str) -> String {
+    let trimmed = cli_command.trim();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return format!("claude {prompt_expr}");
+    }
+    let bin = Path::new(tokens[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tokens[0])
+        .to_lowercase();
+
+    if bin == "agy" {
+        let args: Vec<&str> = tokens[1..]
+            .iter()
+            .copied()
+            .filter(|t| *t != "-p" && *t != "--print" && *t != "--prompt" && *t != "{prompt}")
+            .collect();
+        return if args.is_empty() {
+            format!("{} -i {prompt_expr}", tokens[0])
+        } else {
+            format!("{} {} -i {prompt_expr}", tokens[0], args.join(" "))
+        };
+    }
+
+    if trimmed.contains("{prompt}") {
+        return trimmed.replace("{prompt}", prompt_expr);
+    }
+
+    match bin.as_str() {
+        "opencode" => {
+            let args: Vec<&str> = tokens[1..]
+                .iter()
+                .copied()
+                .filter(|t| *t != "run")
+                .collect();
+            if args.is_empty() {
+                format!("{} --prompt {prompt_expr}", tokens[0])
+            } else {
+                format!("{} {} --prompt {prompt_expr}", tokens[0], args.join(" "))
+            }
+        }
+        "claude" => {
+            let args: Vec<&str> = tokens[1..]
+                .iter()
+                .copied()
+                .filter(|t| *t != "-p" && *t != "--print")
+                .collect();
+            if args.is_empty() {
+                format!("{} {prompt_expr}", tokens[0])
+            } else {
+                format!("{} {} {prompt_expr}", tokens[0], args.join(" "))
+            }
+        }
+        "codex" => {
+            let args: Vec<&str> = tokens[1..]
+                .iter()
+                .copied()
+                .filter(|t| *t != "exec" && *t != "-")
+                .collect();
+            if args.is_empty() {
+                format!("{} {prompt_expr}", tokens[0])
+            } else {
+                format!("{} {} {prompt_expr}", tokens[0], args.join(" "))
+            }
+        }
+        _ => format!("{trimmed} {prompt_expr}"),
+    }
+}
+
+pub fn run_skill(
+    repo_path: &str,
+    skill_path: &str,
+    instruction: &str,
+    selected_files: &[String],
+    prompt_template: Option<&str>,
+    config: &AiCommitConfig,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    if config.provider != "cli" {
+        return Err(
+            "Skills are only supported with a local system CLI provider (e.g. claude, agy, codex, opencode)."
+                .to_string(),
+        );
+    }
+
+    let cli_prompt = build_skill_prompt(
+        repo_path,
+        skill_path,
+        instruction,
+        selected_files,
+        prompt_template,
+    )?;
+
+    let cli_cmd = ensure_noninteractive_skill_permissions(&config.cli_command);
     let raw = call_ai_cli_in_dir(
-        &config.cli_command,
+        &cli_cmd,
         repo_path,
         &cli_prompt,
         config.cli_timeout_secs(),
         progress,
     )?;
     Ok(raw.trim().to_string())
+}
+
+pub fn run_skill_in_terminal(
+    repo_path: &str,
+    skill_path: &str,
+    instruction: &str,
+    selected_files: &[String],
+    prompt_template: Option<&str>,
+    config: &AiCommitConfig,
+) -> Result<String, String> {
+    if config.provider != "cli" {
+        return Err(
+            "Skills are only supported with a local system CLI provider (e.g. claude, agy, codex, opencode)."
+                .to_string(),
+        );
+    }
+    if config.cli_command.trim().is_empty() {
+        return Err("Local AI CLI command is not configured.".to_string());
+    }
+
+    let cli_prompt = build_skill_prompt(
+        repo_path,
+        skill_path,
+        instruction,
+        selected_files,
+        prompt_template,
+    )?;
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir();
+    let prompt_file = tmp_dir.join(format!("gitmerged-skill-prompt-{ts}.txt"));
+    fs::write(&prompt_file, &cli_prompt)
+        .map_err(|e| format!("Failed to write temporary prompt file: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let interactive_cmd =
+            build_interactive_cli_command(&config.cli_command, "\"$(cat \"$PROMPT_FILE\")\"");
+        let script_file = tmp_dir.join(format!("gitmerged-skill-run-{ts}.command"));
+        let script_body = format!(
+            "#!/bin/zsh\n\
+             [ -f \"$HOME/.zshrc\" ] && source \"$HOME/.zshrc\" >/dev/null 2>&1\n\
+             cd {}\n\
+             PROMPT_FILE={}\n\
+             trap 'rm -f \"$PROMPT_FILE\" \"$0\"' EXIT\n\
+             {interactive_cmd}\n",
+            shell_single_quote(repo_path),
+            shell_single_quote(&prompt_file.to_string_lossy()),
+        );
+        fs::write(&script_file, &script_body)
+            .map_err(|e| format!("Failed to write launcher script: {e}"))?;
+        let mut perms = fs::metadata(&script_file)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&script_file, perms).map_err(|e| e.to_string())?;
+
+        logger::info(
+            "ai-cli",
+            format!("TERMINAL LAUNCH cmd=\"{interactive_cmd}\" cwd=\"{repo_path}\""),
+        );
+        Command::new("open")
+            .args(["-a", "Terminal", &script_file.to_string_lossy()])
+            .spawn()
+            .map_err(|e| format!("Failed to open Terminal: {e}"))?;
+        return Ok(interactive_cmd);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps_prompt_expr = "\"$(Get-Content -Raw -Encoding UTF8 $env:PROMPT_FILE)\"";
+        let interactive_cmd = build_interactive_cli_command(&config.cli_command, ps_prompt_expr);
+        let script_file = tmp_dir.join(format!("gitmerged-skill-run-{ts}.ps1"));
+        let script_body = format!(
+            "Set-Location -LiteralPath '{}'\n\
+             $env:PROMPT_FILE = '{}'\n\
+             try {{\n\
+               {interactive_cmd}\n\
+             }} finally {{\n\
+               Remove-Item -Force -ErrorAction SilentlyContinue $env:PROMPT_FILE, $MyInvocation.MyCommand.Path\n\
+             }}\n",
+            repo_path.replace('\'', "''"),
+            prompt_file.to_string_lossy().replace('\'', "''"),
+        );
+        fs::write(&script_file, &script_body)
+            .map_err(|e| format!("Failed to write PowerShell launcher script: {e}"))?;
+
+        logger::info(
+            "ai-cli",
+            format!("TERMINAL LAUNCH cmd=\"{interactive_cmd}\" cwd=\"{repo_path}\""),
+        );
+        Command::new("cmd")
+            .args([
+                "/C",
+                "start",
+                "",
+                "powershell",
+                "-NoExit",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_file.to_string_lossy(),
+            ])
+            .spawn()
+            .map_err(|e| format!("Failed to open terminal: {e}"))?;
+        return Ok(interactive_cmd);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let interactive_cmd =
+            build_interactive_cli_command(&config.cli_command, "\"$(cat \"$PROMPT_FILE\")\"");
+        let script_file = tmp_dir.join(format!("gitmerged-skill-run-{ts}.sh"));
+        let script_body = format!(
+            "#!/bin/sh\n\
+             cd {}\n\
+             PROMPT_FILE={}\n\
+             trap 'rm -f \"$PROMPT_FILE\" \"$0\"' EXIT\n\
+             {interactive_cmd}\n\
+             exec \"${{SHELL:-/bin/sh}}\"\n",
+            shell_single_quote(repo_path),
+            shell_single_quote(&prompt_file.to_string_lossy()),
+        );
+        fs::write(&script_file, &script_body)
+            .map_err(|e| format!("Failed to write launcher script: {e}"))?;
+        let mut perms = fs::metadata(&script_file)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&script_file, perms).map_err(|e| e.to_string())?;
+
+        let script_str = script_file.to_string_lossy().to_string();
+        let candidates: [(&str, &[&str]); 4] = [
+            ("x-terminal-emulator", &["-e", &script_str]),
+            ("gnome-terminal", &["--", &script_str]),
+            ("konsole", &["-e", &script_str]),
+            ("xterm", &["-e", &script_str]),
+        ];
+        logger::info(
+            "ai-cli",
+            format!("TERMINAL LAUNCH cmd=\"{interactive_cmd}\" cwd=\"{repo_path}\""),
+        );
+        for (term, args) in candidates {
+            if Command::new(term).args(args).spawn().is_ok() {
+                return Ok(interactive_cmd);
+            }
+        }
+        return Err("No supported terminal emulator found (tried x-terminal-emulator, gnome-terminal, konsole, xterm).".to_string());
+    }
 }
 
 fn call_openai_compatible_api(
@@ -2235,6 +2777,85 @@ fn strip_ansi_codes(s: &str) -> String {
     out
 }
 
+fn active_ai_cancels() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct AiCancelGuard {
+    id: u64,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AiCancelGuard {
+    fn register() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = active_ai_cancels().lock() {
+            map.insert(id, std::sync::Arc::clone(&flag));
+        }
+        Self { id, flag }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for AiCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = active_ai_cancels().lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
+pub fn cancel_active_ai_cli() -> usize {
+    use std::sync::atomic::Ordering;
+    let mut count = 0usize;
+    if let Ok(map) = active_ai_cancels().lock() {
+        for flag in map.values() {
+            flag.store(true, Ordering::Relaxed);
+            count += 1;
+        }
+    }
+    logger::info("ai-cli", format!("CANCEL requested active_tasks={count}"));
+    count
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let pgid = format!("-{pid}");
+        let _ = Command::new("kill")
+            .args(["-TERM", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let _ = Command::new("kill")
+            .args(["-KILL", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn call_ai_cli_in_dir(
     cli_command: &str,
     cwd: &str,
@@ -2246,12 +2867,31 @@ fn call_ai_cli_in_dir(
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    const PROGRESS_TICK_MS: u64 = 500;
+    const PROGRESS_TICK_MS: u64 = 250;
 
-    let trimmed = cli_command.trim();
-    if trimmed.is_empty() {
+    let raw_trimmed = cli_command.trim();
+    if raw_trimmed.is_empty() {
         return Err("Local AI CLI command is not configured (e.g. `claude -p`).".to_string());
     }
+
+    // `agy -p` / `agy --print` requires the prompt as a flag argument rather than stdin.
+    let normalized = {
+        let tokens: Vec<&str> = raw_trimmed.split_whitespace().collect();
+        let bin = tokens
+            .first()
+            .and_then(|t| Path::new(t).file_name().and_then(|s| s.to_str()))
+            .unwrap_or("")
+            .to_lowercase();
+        let needs_agy_arg = bin == "agy"
+            && !raw_trimmed.contains("{prompt}")
+            && matches!(tokens.last().copied(), Some("-p" | "--print" | "--prompt"));
+        if needs_agy_arg {
+            format!("{raw_trimmed} {{prompt}}")
+        } else {
+            raw_trimmed.to_string()
+        }
+    };
+    let trimmed = normalized.as_str();
 
     let uses_placeholder = trimmed.contains("{prompt}");
     logger::info(
@@ -2297,6 +2937,13 @@ fn call_ai_cli_in_dir(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let cancel_guard = AiCancelGuard::register();
     let started = Instant::now();
     let mut child = cmd
         .spawn()
@@ -2357,11 +3004,37 @@ fn call_ai_cli_in_dir(
         }
     }
 
+    let drain_utf8_chunk = |buf: &Arc<Mutex<Vec<u8>>>, cursor: &mut usize| -> Option<String> {
+        let b = buf.lock().unwrap_or_else(|e| e.into_inner());
+        let len = b.len();
+        if len <= *cursor {
+            return None;
+        }
+        let slice = &b[*cursor..len];
+        let valid_len = match std::str::from_utf8(slice) {
+            Ok(_) => slice.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => slice.len(),
+        };
+        if valid_len == 0 {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&slice[..valid_len]).to_string();
+        *cursor += valid_len;
+        Some(text)
+    };
+
     let timeout = Duration::from_secs(timeout_secs);
-    let mut last_progress_bytes = 0usize;
+    let mut last_stdout_bytes = 0usize;
+    let mut last_stderr_bytes = 0usize;
     let mut last_progress_tick = Instant::now();
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
+        if cancel_guard.is_cancelled() {
+            cancelled = true;
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
@@ -2372,35 +3045,24 @@ fn call_ai_cli_in_dir(
                 if let Some(cb) = progress.as_mut() {
                     let now = Instant::now();
                     if now.duration_since(last_progress_tick) >= Duration::from_millis(PROGRESS_TICK_MS) {
-                        let (cur_bytes, chunk_opt) = {
-                            let b = stdout_buf.lock().unwrap_or_else(|e| e.into_inner());
-                            let len = b.len();
-                            if len > last_progress_bytes {
-                                let slice = &b[last_progress_bytes..len];
-                                // Advance only up to the last complete UTF-8 scalar boundary
-                                // so multi-byte characters (e.g. CJK) are not split across ticks.
-                                let valid_len = match std::str::from_utf8(slice) {
-                                    Ok(_) => slice.len(),
-                                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                                    Err(_) => slice.len(),
-                                };
-                                if valid_len > 0 {
-                                    let text = String::from_utf8_lossy(&slice[..valid_len]).to_string();
-                                    (last_progress_bytes + valid_len, Some(text))
-                                } else {
-                                    (last_progress_bytes, None)
-                                }
-                            } else {
-                                (last_progress_bytes, None)
+                        let err_chunk = drain_utf8_chunk(&stderr_buf, &mut last_stderr_bytes);
+                        let out_chunk = drain_utf8_chunk(&stdout_buf, &mut last_stdout_bytes);
+                        let mut combined = String::new();
+                        if let Some(ec) = err_chunk {
+                            combined.push_str(&ec);
+                        }
+                        if let Some(oc) = out_chunk {
+                            if !combined.is_empty() && !combined.ends_with('\n') && !oc.starts_with('\n') {
+                                combined.push('\n');
                             }
-                        };
-                        if let Some(chunk) = chunk_opt {
+                            combined.push_str(&oc);
+                        }
+                        if !combined.is_empty() {
                             (**cb)(&AiProgress {
                                 elapsed_secs: started.elapsed().as_secs(),
-                                output_bytes: cur_bytes,
-                                chunk,
+                                output_bytes: last_stdout_bytes + last_stderr_bytes,
+                                chunk: combined,
                             });
-                            last_progress_bytes = cur_bytes;
                         }
                         last_progress_tick = now;
                     }
@@ -2417,9 +3079,14 @@ fn call_ai_cli_in_dir(
 
     let elapsed_ms = started.elapsed().as_millis();
 
+    if cancelled {
+        kill_process_tree(&mut child);
+        logger::info("ai-cli", format!("CANCELLED ({elapsed_ms}ms) cmd=\"{trimmed}\""));
+        return Err("AI CLI cancelled by user.".to_string());
+    }
+
     if timed_out {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_process_tree(&mut child);
         let out_bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let err_bytes = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let stderr_clean = strip_ansi_codes(&String::from_utf8_lossy(&err_bytes))
@@ -2453,6 +3120,29 @@ fn call_ai_cli_in_dir(
     let status = status.expect("loop only exits None when timed out");
     let _ = stdout_handle.join();
     let _ = stderr_handle.join();
+
+    // Flush any remaining buffered stderr/stdout to progress so the UI sees the complete trace
+    if let Some(cb) = progress.as_mut() {
+        let err_chunk = drain_utf8_chunk(&stderr_buf, &mut last_stderr_bytes);
+        let out_chunk = drain_utf8_chunk(&stdout_buf, &mut last_stdout_bytes);
+        let mut combined = String::new();
+        if let Some(ec) = err_chunk {
+            combined.push_str(&ec);
+        }
+        if let Some(oc) = out_chunk {
+            if !combined.is_empty() && !combined.ends_with('\n') && !oc.starts_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&oc);
+        }
+        if !combined.is_empty() {
+            (**cb)(&AiProgress {
+                elapsed_secs: started.elapsed().as_secs(),
+                output_bytes: last_stdout_bytes + last_stderr_bytes,
+                chunk: combined,
+            });
+        }
+    }
     let out_bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let err_bytes = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let stdout_clean = strip_ansi_codes(&String::from_utf8_lossy(&out_bytes));

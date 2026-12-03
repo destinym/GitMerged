@@ -8,12 +8,13 @@ export interface AiProgressEvent {
 }
 
 export interface AiProgressState {
+  running: boolean;
   elapsedSecs: number;
   outputBytes: number;
   preview: string;
 }
 
-const MAX_PREVIEW_CHARS = 600;
+const MAX_PREVIEW_CHARS = 12_000;
 
 export function stripAnsi(s: string): string {
   return s.replace(
@@ -34,9 +35,16 @@ export function useAiProgress() {
     }
   }, []);
 
-  const stop = useCallback(() => {
+  const clear = useCallback(() => {
     clearTimer();
     setProgress(null);
+  }, [clearTimer]);
+
+  const stop = useCallback(() => {
+    clearTimer();
+    setProgress((prev) =>
+      prev && prev.preview.trim().length > 0 ? { ...prev, running: false } : null
+    );
   }, [clearTimer]);
 
   const start = useCallback((): Channel<AiProgressEvent> => {
@@ -44,6 +52,7 @@ export function useAiProgress() {
     const ch = new Channel<AiProgressEvent>();
     ch.onmessage = (msg) => {
       setProgress((prev) => ({
+        running: prev?.running ?? true,
         elapsedSecs: Math.max(prev?.elapsedSecs ?? 0, msg.elapsedSecs),
         outputBytes: msg.outputBytes,
         preview: stripAnsi((prev?.preview ?? "") + msg.chunk).slice(
@@ -51,10 +60,10 @@ export function useAiProgress() {
         ),
       }));
     };
-    setProgress({ elapsedSecs: 0, outputBytes: 0, preview: "" });
+    setProgress({ running: true, elapsedSecs: 0, outputBytes: 0, preview: "" });
     timerRef.current = window.setInterval(() => {
       setProgress((prev) =>
-        prev ? { ...prev, elapsedSecs: prev.elapsedSecs + 1 } : prev
+        prev && prev.running ? { ...prev, elapsedSecs: prev.elapsedSecs + 1 } : prev
       );
     }, 1000);
     return ch;
@@ -62,5 +71,5 @@ export function useAiProgress() {
 
   useEffect(() => clearTimer, [clearTimer]);
 
-  return { progress, start, stop };
+  return { progress, start, stop, clear };
 }

@@ -3232,6 +3232,66 @@ body,
   gap: 10px;
 }
 
+.ai-provider-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-root);
+}
+
+.ai-provider-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.ai-provider-seg-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+}
+
+.ai-provider-seg-btn.is-active {
+  background: rgba(53, 116, 240, 0.22);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ai-chip-unavailable {
+  opacity: 0.55;
+}
+
+.ai-chip-unavailable.ai-chip-selected {
+  opacity: 0.9;
+}
+
+.cli-status-dot {
+  font-size: 9px;
+  line-height: 1;
+}
+
+.cli-status-dot.is-on {
+  color: #59cc74;
+}
+
+.cli-status-dot.is-off {
+  color: var(--text-muted);
+}
+
 .ai-preset-row {
   display: flex;
   flex-direction: column;
@@ -3401,6 +3461,50 @@ body,
 .skill-run-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
+}
+
+.skill-vars-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  line-height: 1.4;
+}
+
+.skill-template-collapsible {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.skill-template-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.skill-template-toggle:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.skill-template-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
 }
 
 .skill-error-box {
@@ -3419,6 +3523,37 @@ body,
   border: 1px solid rgba(73, 156, 84, 0.4);
   border-radius: 6px;
   padding: 8px 10px;
+}
+
+.clarify-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.clarify-option-btn {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.clarify-option-btn:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.clarify-option-btn.is-selected {
+  border-color: var(--accent);
+  background: rgba(88, 166, 255, 0.12);
+  font-weight: 500;
 }
 
 .ai-output-box {
@@ -3494,12 +3629,45 @@ body,
 }
 
 .ai-progress-header {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
   color: var(--text-muted);
   font-size: 12px;
   white-space: nowrap;
+}
+
+.ai-progress-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ai-progress-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ai-progress-toggle:hover {
+  color: var(--accent);
+}
+
+.ai-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .ai-progress-bytes {
@@ -3509,7 +3677,7 @@ body,
 
 .ai-progress-preview {
   margin: 0;
-  max-height: 84px;
+  max-height: 120px;
   overflow-y: auto;
   font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
   font-size: 11px;
@@ -3522,6 +3690,10 @@ body,
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;
+}
+
+.ai-progress-preview.is-expanded {
+  max-height: 280px;
 }
 
 .modal-hint {

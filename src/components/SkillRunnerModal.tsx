@@ -1,14 +1,17 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, Copy, ExternalLink, Play, RefreshCw, Sparkles, Terminal, X, Zap } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Play, RefreshCw, RotateCcw, Save, Sparkles, Terminal, X, Zap } from "lucide-react";
 import type { AiCommitConfig, SkillEntry } from "../types";
 import {
   AI_CONFIG_CHANGED_EVENT,
+  DEFAULT_SKILL_PROMPT_TEMPLATE,
   getAiConfigSummary,
   isAiConfigured,
   loadAiConfig,
   loadDefaultSkillPath,
   loadExtraSkillDirs,
+  loadSkillPromptTemplate,
+  saveSkillPromptTemplate,
   supportsSkills,
 } from "./AiSettingsModal";
 import { useI18n } from "../i18n";
@@ -38,7 +41,12 @@ export function SkillRunnerModal({
     initialSkillPath ?? loadDefaultSkillPath() ?? ""
   );
   const [instruction, setInstruction] = useState("");
+  const [promptTemplate, setPromptTemplate] = useState<string>(loadSkillPromptTemplate);
+  const [showTemplateEditor, setShowTemplateEditor] = useState(false);
+  const [templateSaved, setTemplateSaved] = useState(false);
   const [running, setRunning] = useState(false);
+  const [launchingTerminal, setLaunchingTerminal] = useState(false);
+  const [terminalNotice, setTerminalNotice] = useState<string | null>(null);
   const [output, setOutput] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -101,6 +109,7 @@ export function SkillRunnerModal({
       return;
     }
     setError(null);
+    setTerminalNotice(null);
     setOutput("");
     setRunning(true);
     const progressChannel = aiProgress.start();
@@ -110,6 +119,7 @@ export function SkillRunnerModal({
         skillPath: selectedPath,
         instruction: instruction.trim(),
         selectedFiles,
+        promptTemplate,
         config: cfg,
         progress: progressChannel,
       });
@@ -119,6 +129,38 @@ export function SkillRunnerModal({
     } finally {
       aiProgress.stop();
       setRunning(false);
+    }
+  };
+
+  const handleRunInTerminal = async () => {
+    if (!selectedPath || launchingTerminal) return;
+    const cfg: AiCommitConfig = loadAiConfig();
+    if (!supportsSkills(cfg)) {
+      setError(t("skills.injectHint"));
+      return;
+    }
+    if (!isAiConfigured(cfg)) {
+      setError(t("ai.notConfigured"));
+      onOpenAiSettings?.();
+      return;
+    }
+    setError(null);
+    setTerminalNotice(null);
+    setLaunchingTerminal(true);
+    try {
+      await invoke<string>("run_skill_in_terminal_cmd", {
+        repoPath,
+        skillPath: selectedPath,
+        instruction: instruction.trim(),
+        selectedFiles,
+        promptTemplate,
+        config: cfg,
+      });
+      setTerminalNotice(t("skills.terminalLaunched", { cli: getAiConfigSummary(cfg).label }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLaunchingTerminal(false);
     }
   };
 
@@ -198,7 +240,65 @@ export function SkillRunnerModal({
                 />
               </label>
 
+              <div className="skill-template-collapsible">
+                <button
+                  type="button"
+                  className="skill-template-toggle"
+                  onClick={() => setShowTemplateEditor((v) => !v)}
+                >
+                  {showTemplateEditor ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  <span>{t("skills.promptTemplateTitle")}</span>
+                  {promptTemplate !== DEFAULT_SKILL_PROMPT_TEMPLATE && (
+                    <span className="tree-count">{t("skills.promptTemplateCustomBadge")}</span>
+                  )}
+                </button>
+                {showTemplateEditor && (
+                  <div className="skill-template-editor">
+                    <div className="skill-vars-hint">{t("skills.promptTemplateVars")}</div>
+                    <textarea
+                      className="modal-input ai-textarea"
+                      rows={7}
+                      value={promptTemplate}
+                      onChange={(e) => setPromptTemplate(e.target.value)}
+                    />
+                    <div className="inline-btns" style={{ justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="btn-tiny"
+                        disabled={promptTemplate === DEFAULT_SKILL_PROMPT_TEMPLATE}
+                        onClick={() => setPromptTemplate(DEFAULT_SKILL_PROMPT_TEMPLATE)}
+                      >
+                        <RotateCcw size={10} /> {t("skills.promptTemplateReset")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-tiny"
+                        onClick={() => {
+                          saveSkillPromptTemplate(promptTemplate);
+                          setTemplateSaved(true);
+                          window.setTimeout(() => setTemplateSaved(false), 1600);
+                        }}
+                      >
+                        {templateSaved ? <Check size={10} /> : <Save size={10} />}{" "}
+                        {templateSaved
+                          ? t("skills.promptTemplateSaved")
+                          : t("skills.promptTemplateSaveDefault")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="skill-run-actions">
+                <button
+                  className="btn btn-sm"
+                  disabled={launchingTerminal || !selectedPath}
+                  onClick={() => void handleRunInTerminal()}
+                  title={t("skills.runInTerminalHint")}
+                >
+                  {launchingTerminal ? <RefreshCw size={12} className="spin" /> : <Terminal size={12} />}
+                  <span>{t("skills.runInTerminal")}</span>
+                </button>
                 <button
                   className="btn btn-sm btn-primary"
                   disabled={running || !selectedPath || !instruction.trim()}
@@ -213,6 +313,8 @@ export function SkillRunnerModal({
                 label={t("skills.running")}
                 className="ai-progress-block"
               />
+
+              {terminalNotice && <div className="skill-ok-box">{terminalNotice}</div>}
 
               {error && <div className="skill-error-box">{error}</div>}
 

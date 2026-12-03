@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import type {
   AiCommitConfig,
+  AiCommitGenResult,
   CommitResult,
   CommitTemplate,
   DiffChange,
@@ -49,6 +50,8 @@ import {
   loadActiveTemplateId,
   loadAiConfig,
   loadCommitTemplates,
+  loadDefaultSkillPath,
+  loadSkillPromptTemplate,
   saveActiveTemplateId,
   saveAiConfig,
   saveCommitTemplates,
@@ -101,6 +104,8 @@ export function CommitView({
   const [reviewingAi, setReviewingAi] = useState(false);
   const [reviewOutput, setReviewOutput] = useState<string | null>(null);
   const [skillRunnerPath, setSkillRunnerPath] = useState<string | null | undefined>(undefined);
+  const [commitClarify, setCommitClarify] = useState<AiCommitGenResult | null>(null);
+  const [clarifyAnswer, setClarifyAnswer] = useState("");
   const commitProgress = useAiProgress();
   const reviewProgress = useAiProgress();
 
@@ -145,7 +150,7 @@ export function CommitView({
     setTplMenuOpen(false);
   };
 
-  const handleGenerateAiCommit = async () => {
+  const handleGenerateAiCommit = async (userAnswer?: string) => {
     if (generatingAi || disabled) return;
     const freshConfig = loadAiConfig();
     setAiConfig(freshConfig);
@@ -159,20 +164,53 @@ export function CommitView({
     setGeneratingAi(true);
     const progressChannel = commitProgress.start();
     try {
-      const generated = await invoke<string>("generate_ai_commit_cmd", {
+      const defaultSkill = supportsSkills(freshConfig) ? loadDefaultSkillPath() : null;
+      const answerStr = typeof userAnswer === "string" ? userAnswer.trim() : "";
+      const result = await invoke<AiCommitGenResult>("generate_ai_commit_cmd", {
         repoPath,
         files,
         template: activeTemplate?.content ?? null,
-        skillPaths: [],
+        skillPaths: defaultSkill ? [defaultSkill] : [],
+        userAnswer: answerStr ? answerStr : null,
         config: freshConfig,
         progress: progressChannel,
       });
-      setMessage(generated);
+      if (result.status === "needs_input") {
+        setCommitClarify(result);
+        setClarifyAnswer(result.options[0] ?? "");
+      } else {
+        setCommitClarify(null);
+        setClarifyAnswer("");
+        setMessage(result.message);
+      }
     } catch (e) {
       onError(String(e));
     } finally {
       commitProgress.stop();
       setGeneratingAi(false);
+    }
+  };
+
+  const handleOpenCommitInTerminal = async () => {
+    const freshConfig = loadAiConfig();
+    const defaultSkill = supportsSkills(freshConfig) ? loadDefaultSkillPath() : null;
+    if (!defaultSkill) return;
+    const files = Array.from(checkedPaths);
+    const baseHint = commitClarify?.question
+      ? `${commitClarify.question}\n${clarifyAnswer.trim()}`.trim()
+      : "请结合当前 git 改动与 RDM 任务，帮我确认要关联的任务并生成提交信息。";
+    try {
+      await invoke<string>("run_skill_in_terminal_cmd", {
+        repoPath,
+        skillPath: defaultSkill,
+        instruction: baseHint,
+        selectedFiles: files,
+        promptTemplate: loadSkillPromptTemplate(),
+        config: freshConfig,
+      });
+      setCommitClarify(null);
+    } catch (e) {
+      onError(String(e));
     }
   };
 
@@ -191,10 +229,11 @@ export function CommitView({
     setReviewOutput("");
     const progressChannel = reviewProgress.start();
     try {
+      const defaultSkill = supportsSkills(freshConfig) ? loadDefaultSkillPath() : null;
       const report = await invoke<string>("ai_review_changes_cmd", {
         repoPath,
         files,
-        skillPaths: [],
+        skillPaths: defaultSkill ? [defaultSkill] : [],
         config: freshConfig,
         progress: progressChannel,
       });
@@ -864,6 +903,106 @@ export function CommitView({
           onOpenAiSettings={() => setAiModalTab("ai")}
           onClose={() => setSkillRunnerPath(undefined)}
         />
+      )}
+
+      {commitClarify && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!generatingAi) setCommitClarify(null);
+          }}
+        >
+          <div className="modal-card modal-lg" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <Sparkles size={14} className="icon-accent" />
+                <span>{t("ai.clarifyTitle")}</span>
+              </div>
+              <button
+                className="icon-btn"
+                disabled={generatingAi}
+                onClick={() => setCommitClarify(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body ai-settings-body">
+              <div className="skill-desc-box">{commitClarify.question}</div>
+
+              {commitClarify.options.length > 0 && (
+                <div className="clarify-options">
+                  {commitClarify.options.map((opt) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      className={`clarify-option-btn ${clarifyAnswer === opt ? "is-selected" : ""}`}
+                      onClick={() => setClarifyAnswer(opt)}
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <label className="modal-field">
+                <span className="modal-label">{t("ai.clarifyInputLabel")}</span>
+                <input
+                  className="modal-input"
+                  type="text"
+                  autoFocus
+                  value={clarifyAnswer}
+                  onChange={(e) => setClarifyAnswer(e.target.value)}
+                  placeholder={t("ai.clarifyInputPlaceholder")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && clarifyAnswer.trim() && !generatingAi) {
+                      e.preventDefault();
+                      void handleGenerateAiCommit(clarifyAnswer);
+                    }
+                    if (e.key === "Escape" && !generatingAi) {
+                      setCommitClarify(null);
+                    }
+                  }}
+                />
+              </label>
+
+              <AiProgressPanel
+                progress={commitProgress.progress}
+                label={t("ai.generating")}
+                className="ai-progress-block"
+              />
+            </div>
+            <div className="modal-footer">
+              <button
+                className="btn btn-sm"
+                disabled={generatingAi}
+                onClick={() => void handleOpenCommitInTerminal()}
+                style={{ marginRight: "auto" }}
+              >
+                <Terminal size={12} /> {t("skills.runInTerminal")}
+              </button>
+              {commitClarify.message && (
+                <button
+                  className="btn btn-sm"
+                  disabled={generatingAi}
+                  onClick={() => {
+                    setMessage(commitClarify.message);
+                    setCommitClarify(null);
+                  }}
+                >
+                  {t("ai.clarifyUseDraft")}
+                </button>
+              )}
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={generatingAi || !clarifyAnswer.trim()}
+                onClick={() => void handleGenerateAiCommit(clarifyAnswer)}
+              >
+                {generatingAi ? <RefreshCw size={12} className="spin" /> : <Sparkles size={12} />}{" "}
+                {generatingAi ? t("ai.generating") : t("ai.clarifyContinue")}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Stash Save Modal */}

@@ -10,7 +10,7 @@ use tauri::Emitter;
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
     abort_merge, abort_rebase, ai_generate_pr, ai_resolve_conflict, ai_review_changes,
-    build_create_pr_url, checkout_branch, cherry_pick_commit, commit_changes, compare_branches, compare_commits,
+    build_create_pr_url, cancel_active_ai_cli, checkout_branch, cherry_pick_commit, commit_changes, compare_branches, compare_commits,
     complete_merge, continue_rebase, create_branch, create_tag, delete_branch, delete_tag,
     discard_file_changes, discover_skills, detect_local_ai_clis, fetch_repo,
     generate_ai_commit_message, get_branch_file_diff, get_commit_file_diff, get_commit_files,
@@ -18,8 +18,10 @@ use git::{
     get_working_file_diff, inspect_repo, list_reflog, list_stashes, list_tags,
     list_working_changes, list_worktrees, merge_branch, pull_branch, push_current_branch,
     read_three_stages, rebase_branch, rename_branch, reset_to_commit, revert_commit,
-    revert_working_hunk, run_interactive_rebase, run_skill, save_and_stage, stash_apply,
-    stash_drop, stash_save, test_ai_connection, AiCommitConfig, AiConflictResolution, AiProgress, BlameLine, BranchCompareData,
+    revert_working_hunk, run_interactive_rebase, run_skill, run_skill_in_terminal, save_and_stage,
+    stash_apply,
+    stash_drop, stash_save, test_ai_connection, AiCommitConfig, AiCommitGenResult,
+    AiConflictResolution, AiProgress, BlameLine, BranchCompareData,
     ChangedFile, CommitEntry, CommitResult, DetectedCli, MergeResult, RebasePlanItem, ReflogEntry,
     RepoInfo, SkillEntry, StashEntry, TagEntry, WorkingChangeEntry, WorktreeEntry,
 };
@@ -472,17 +474,19 @@ async fn generate_ai_commit_cmd(
     files: Vec<String>,
     template: Option<String>,
     skill_paths: Option<Vec<String>>,
+    user_answer: Option<String>,
     config: AiCommitConfig,
     progress: Channel<AiProgress>,
-) -> Result<String, String> {
+) -> Result<AiCommitGenResult, String> {
     let skills = skill_paths.unwrap_or_default();
     logger::info(
         "cmd",
         format!(
-            "generate_ai_commit_cmd repo_path={repo_path} provider={} files={} skills={}",
+            "generate_ai_commit_cmd repo_path={repo_path} provider={} files={} skills={} has_answer={}",
             config.provider,
             files.len(),
-            skills.len()
+            skills.len(),
+            user_answer.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false),
         ),
     );
     tauri::async_runtime::spawn_blocking(move || {
@@ -494,6 +498,7 @@ async fn generate_ai_commit_cmd(
             &files,
             template.as_deref(),
             &skills,
+            user_answer.as_deref(),
             &config,
             Some(&mut on_progress),
         )
@@ -591,6 +596,11 @@ async fn detect_ai_clis_cmd() -> Result<Vec<DetectedCli>, String> {
 }
 
 #[tauri::command]
+fn cancel_ai_cli_cmd() -> usize {
+    cancel_active_ai_cli()
+}
+
+#[tauri::command]
 async fn test_ai_connection_cmd(config: AiCommitConfig) -> Result<String, String> {
     logger::info(
         "cmd",
@@ -619,6 +629,7 @@ async fn run_skill_cmd(
     skill_path: String,
     instruction: String,
     selected_files: Option<Vec<String>>,
+    prompt_template: Option<String>,
     config: AiCommitConfig,
     progress: Channel<AiProgress>,
 ) -> Result<String, String> {
@@ -636,8 +647,37 @@ async fn run_skill_cmd(
             &skill_path,
             &instruction,
             &files,
+            prompt_template.as_deref(),
             &config,
             Some(&mut on_progress),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn run_skill_in_terminal_cmd(
+    repo_path: String,
+    skill_path: String,
+    instruction: String,
+    selected_files: Option<Vec<String>>,
+    prompt_template: Option<String>,
+    config: AiCommitConfig,
+) -> Result<String, String> {
+    let files = selected_files.unwrap_or_default();
+    logger::info(
+        "cmd",
+        format!("run_skill_in_terminal_cmd skill_path={skill_path} repo_path={repo_path}"),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        run_skill_in_terminal(
+            &repo_path,
+            &skill_path,
+            &instruction,
+            &files,
+            prompt_template.as_deref(),
+            &config,
         )
     })
     .await
@@ -820,9 +860,11 @@ pub fn run() {
             ai_generate_pr_cmd,
             discover_skills_cmd,
             detect_ai_clis_cmd,
+            cancel_ai_cli_cmd,
             test_ai_connection_cmd,
             open_create_pr_cmd,
             run_skill_cmd,
+            run_skill_in_terminal_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GitMerged");
