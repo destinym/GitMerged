@@ -17,7 +17,7 @@ use git::{
     generate_ai_commit_message, get_branch_file_diff, get_commit_file_diff, get_commit_files,
     get_commits_file_diff, get_file_blame, get_file_history, get_git_log, get_last_commit_message,
     get_working_file_diff, inspect_repo, list_reflog, list_stashes, list_tags,
-    list_working_changes, list_worktrees, merge_branch, pull_branch, push_current_branch,
+    list_working_changes, list_worktrees, merge_branch, pull_branch, push_current_branch, push_tag,
     read_three_stages, rebase_branch, rename_branch, reset_to_commit, revert_commit,
     revert_working_hunk, run_interactive_rebase, run_skill, run_skill_in_terminal, save_and_stage,
     stash_apply,
@@ -307,6 +307,14 @@ async fn create_tag_cmd(
 #[tauri::command]
 async fn delete_tag_cmd(repo_path: String, name: String) -> Result<RepoInfo, String> {
     tauri::async_runtime::spawn_blocking(move || delete_tag(&repo_path, &name))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn push_tag_cmd(repo_path: String, name: String) -> Result<RepoInfo, String> {
+    logger::info("cmd", format!("push_tag_cmd repo_path={repo_path} name={name}"));
+    tauri::async_runtime::spawn_blocking(move || push_tag(&repo_path, &name))
         .await
         .map_err(|e| format!("Task join error: {e}"))?
 }
@@ -956,6 +964,7 @@ pub fn run() {
             tag_list,
             create_tag_cmd,
             delete_tag_cmd,
+            push_tag_cmd,
             commits_compare,
             commits_file_diff,
             cherry_pick_cmd,

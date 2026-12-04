@@ -4249,6 +4249,16 @@ pub fn delete_tag(repo_path: &str, name: &str) -> Result<RepoInfo, String> {
     inspect_repo(repo_path)
 }
 
+pub fn push_tag(repo_path: &str, name: &str) -> Result<RepoInfo, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Tag name cannot be empty".to_string());
+    }
+    let refspec = format!("refs/tags/{trimmed}");
+    run_git(repo_path, &["push", "origin", &refspec])?;
+    inspect_repo(repo_path)
+}
+
 fn run_conflict_capable_git(
     repo_path: &str,
     args: &[&str],

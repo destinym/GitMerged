@@ -112,8 +112,13 @@ const zhCN = {
   "tag.msgPlaceholder": "留空则创建轻量标签",
   "tag.create": "创建标签",
   "tag.delete": "删除标签",
+  "tag.push": "推送标签到远程 (origin)",
+  "tag.pushAfterCreate": "创建后立即推送到远程 (origin)",
+  "tag.creatingAndPushing": "创建并推送中...",
   "tag.empty": "暂无标签",
   "notice.tagCreated": "已创建标签：{name}",
+  "notice.tagCreatedAndPushed": "已创建并推送标签到远程：{name}",
+  "notice.tagPushed": "已推送标签到远程：{name}",
   "notice.tagDeleted": "已删除标签：{name}",
 
   // Commit Amend & Log Actions
@@ -567,8 +572,13 @@ const en: Record<TranslationKey, string> = {
   "tag.msgPlaceholder": "Leave empty for lightweight tag",
   "tag.create": "Create Tag",
   "tag.delete": "Delete Tag",
+  "tag.push": "Push tag to remote (origin)",
+  "tag.pushAfterCreate": "Push to remote (origin) immediately",
+  "tag.creatingAndPushing": "Creating & Pushing...",
   "tag.empty": "No tags",
   "notice.tagCreated": "Created tag: {name}",
+  "notice.tagCreatedAndPushed": "Created and pushed tag to origin: {name}",
+  "notice.tagPushed": "Pushed tag to origin: {name}",
   "notice.tagDeleted": "Deleted tag: {name}",
 
   // Commit Amend & Log Actions

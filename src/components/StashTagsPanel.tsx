@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronRight, Plus, Tag, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, RefreshCw, Tag, Trash2, Upload, X } from "lucide-react";
 import type { RepoInfo, TagEntry } from "../types";
 import { useI18n } from "../i18n";
 
@@ -27,6 +27,9 @@ export function StashTagsPanel({
   const [tagModal, setTagModal] = useState(false);
   const [tagName, setTagName] = useState("");
   const [tagMsg, setTagMsg] = useState("");
+  const [pushAfterCreate, setPushAfterCreate] = useState(false);
+  const [creatingTag, setCreatingTag] = useState(false);
+  const [pushingTag, setPushingTag] = useState<string | null>(null);
 
   useEffect(() => {
     if (!tagsOpen) return;
@@ -37,20 +40,42 @@ export function StashTagsPanel({
 
   const handleCreateTag = async () => {
     const name = tagName.trim();
-    if (!name) return;
+    if (!name || creatingTag) return;
+    setCreatingTag(true);
     try {
-      const repo = await invoke<RepoInfo>("create_tag_cmd", {
+      let repo = await invoke<RepoInfo>("create_tag_cmd", {
         repoPath,
         name,
         target: null,
         message: tagMsg.trim() || null,
       });
+      if (pushAfterCreate) {
+        repo = await invoke<RepoInfo>("push_tag_cmd", { repoPath, name });
+        onRepoUpdated(repo, t("notice.tagCreatedAndPushed", { name }));
+      } else {
+        onRepoUpdated(repo, t("notice.tagCreated", { name }));
+      }
       setTagModal(false);
       setTagName("");
       setTagMsg("");
-      onRepoUpdated(repo, t("notice.tagCreated", { name }));
+      setPushAfterCreate(false);
     } catch (e) {
       onError(String(e));
+    } finally {
+      setCreatingTag(false);
+    }
+  };
+
+  const handlePushTag = async (name: string) => {
+    if (pushingTag) return;
+    setPushingTag(name);
+    try {
+      const repo = await invoke<RepoInfo>("push_tag_cmd", { repoPath, name });
+      onRepoUpdated(repo, t("notice.tagPushed", { name }));
+    } catch (e) {
+      onError(String(e));
+    } finally {
+      setPushingTag(null);
     }
   };
 
@@ -111,7 +136,19 @@ export function StashTagsPanel({
                   <div className="extra-item-actions">
                     <button
                       className="icon-btn"
-                      disabled={disabled}
+                      disabled={disabled || pushingTag !== null}
+                      onClick={() => void handlePushTag(tg.name)}
+                      title={t("tag.push")}
+                    >
+                      {pushingTag === tg.name ? (
+                        <RefreshCw size={11} className="spin" />
+                      ) : (
+                        <Upload size={11} />
+                      )}
+                    </button>
+                    <button
+                      className="icon-btn"
+                      disabled={disabled || pushingTag !== null}
                       onClick={() => handleDeleteTag(tg.name)}
                       title={t("tag.delete")}
                     >
@@ -163,17 +200,25 @@ export function StashTagsPanel({
                   onChange={(e) => setTagMsg(e.target.value)}
                 />
               </label>
+              <label className="modal-checkbox">
+                <input
+                  type="checkbox"
+                  checked={pushAfterCreate}
+                  onChange={(e) => setPushAfterCreate(e.target.checked)}
+                />
+                <span>{t("tag.pushAfterCreate")}</span>
+              </label>
             </div>
             <div className="modal-footer">
-              <button className="btn" onClick={() => setTagModal(false)}>
+              <button className="btn" disabled={creatingTag} onClick={() => setTagModal(false)}>
                 {t("branch.cancel")}
               </button>
               <button
                 className="btn btn-primary"
-                disabled={!tagName.trim()}
+                disabled={!tagName.trim() || creatingTag}
                 onClick={handleCreateTag}
               >
-                {t("tag.create")}
+                {creatingTag ? t("tag.creatingAndPushing") : t("tag.create")}
               </button>
             </div>
           </div>
