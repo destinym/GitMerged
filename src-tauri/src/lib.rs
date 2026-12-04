@@ -747,6 +747,8 @@ pub fn run() {
     logger::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let open_settings = MenuItem::with_id(
                 app,
@@ -794,6 +796,13 @@ pub fn run() {
                 ],
             )?;
 
+            let check_update_help = MenuItem::with_id(
+                app,
+                "menu-check-update-help",
+                "Check for Updates... / 检查更新",
+                true,
+                None::<&str>,
+            )?;
             let open_github = MenuItem::with_id(
                 app,
                 "menu-open-github",
@@ -801,7 +810,21 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let help_menu = Submenu::with_items(app, "Help", true, &[&open_github])?;
+            let help_menu = Submenu::with_items(
+                app,
+                "Help",
+                true,
+                &[&check_update_help, &PredefinedMenuItem::separator(app)?, &open_github],
+            )?;
+
+            #[cfg(target_os = "macos")]
+            let check_update_app = MenuItem::with_id(
+                app,
+                "menu-check-update",
+                "Check for Updates... / 检查更新",
+                true,
+                None::<&str>,
+            )?;
 
             #[cfg(target_os = "macos")]
             let app_menu = Submenu::with_items(
@@ -810,6 +833,7 @@ pub fn run() {
                 true,
                 &[
                     &PredefinedMenuItem::about(app, None, None)?,
+                    &check_update_app,
                     &PredefinedMenuItem::separator(app)?,
                     &PredefinedMenuItem::services(app, None)?,
                     &PredefinedMenuItem::separator(app)?,
@@ -845,6 +869,9 @@ pub fn run() {
             }
             "menu-lang-en" => {
                 let _ = app.emit("menu:set-locale", "en");
+            }
+            "menu-check-update" | "menu-check-update-help" => {
+                let _ = app.emit("menu:check-update", ());
             }
             "menu-open-github" => {
                 open_external_url("https://github.com/destinym/gitmerged");

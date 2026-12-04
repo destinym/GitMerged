@@ -64,6 +64,8 @@ pub struct WorkingChangeEntry {
 pub struct CommitResult {
     pub message: String,
     pub repo: RepoInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -855,17 +857,33 @@ pub fn commit_changes(
         format!("Committed {} file(s)", files.len())
     };
 
+    let mut push_error: Option<String> = None;
     if push {
         let push_res = run_git(repo_path, &["push"]);
         if let Err(err) = push_res {
             if err.contains("has no upstream branch") || err.contains("set-upstream") {
-                let branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])?
-                    .trim()
-                    .to_string();
-                run_git(repo_path, &["push", "-u", "origin", &branch])?;
-                summary = format!("Committed & pushed '{branch}'");
+                match run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+                    Ok(branch_out) => {
+                        let branch = branch_out.trim().to_string();
+                        match run_git(repo_path, &["push", "-u", "origin", &branch]) {
+                            Ok(_) => {
+                                summary = format!("Committed & pushed '{branch}'");
+                            }
+                            Err(push_err) => {
+                                push_error = Some(format!(
+                                    "Committed locally, but push failed: {push_err}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(branch_err) => {
+                        push_error = Some(format!(
+                            "Committed locally, but push failed: {branch_err}"
+                        ));
+                    }
+                }
             } else {
-                return Err(format!("Committed locally, but push failed: {err}"));
+                push_error = Some(format!("Committed locally, but push failed: {err}"));
             }
         } else {
             summary = if amend {
@@ -880,6 +898,7 @@ pub fn commit_changes(
     Ok(CommitResult {
         message: summary,
         repo,
+        push_error,
     })
 }
 
@@ -919,6 +938,7 @@ pub fn push_current_branch(repo_path: &str, force_with_lease: bool) -> Result<Co
             format!("Pushed '{branch}' to remote")
         },
         repo,
+        push_error: None,
     })
 }
 

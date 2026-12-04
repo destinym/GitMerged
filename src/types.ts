@@ -193,6 +193,7 @@ export interface WorkingChangeEntry {
 export interface CommitResult {
   message: string;
   repo: RepoInfo;
+  pushError?: string;
 }
 
 export interface CommitEntry {

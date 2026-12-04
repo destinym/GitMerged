@@ -48,6 +48,7 @@ import { CommitView } from "./components/CommitView";
 import { StashTagsPanel } from "./components/StashTagsPanel";
 import { WorktreesPanel } from "./components/WorktreesPanel";
 import { AiOutputModal, SkillRunnerModal, resolvePrSkillPath } from "./components/SkillRunnerModal";
+import { UpdateModal, runUpdateCheck, type UpdateModalState } from "./components/UpdateModal";
 import { useAiProgress } from "./hooks/useAiProgress";
 import {
   AI_CONFIG_CHANGED_EVENT,
@@ -151,6 +152,8 @@ function hasRemoteStateChanged(prev: RepoInfo, next: RepoInfo): boolean {
     prev.branch !== next.branch ||
     prev.behindCount !== next.behindCount ||
     prev.aheadCount !== next.aheadCount ||
+    prev.changesCount !== next.changesCount ||
+    prev.stashesCount !== next.stashesCount ||
     prev.branches.length !== next.branches.length
   ) {
     return true;
@@ -293,6 +296,9 @@ export function App() {
       listen("menu:open-settings", () => {
         setGlobalAiSettingsOpen(true);
       }),
+      listen("menu:check-update", () => {
+        void runUpdateCheck(false, setUpdateModal);
+      }),
     ]).then((fns) => {
       if (!active) {
         fns.forEach((fn) => fn());
@@ -318,6 +324,14 @@ export function App() {
   const prAiProgress = useAiProgress();
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [globalAiSettingsOpen, setGlobalAiSettingsOpen] = useState(false);
+  const [updateModal, setUpdateModal] = useState<UpdateModalState | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void runUpdateCheck(true, setUpdateModal);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, []);
   const [aiConfig, setAiConfig] = useState(loadAiConfig);
   const [enabledSkillsCount, setEnabledSkillsCount] = useState<number>(() =>
     loadEnabledSkillPaths().length
@@ -427,6 +441,7 @@ export function App() {
 
   const silentFetchingRef = useRef(false);
   const lastFetchedAtRef = useRef<number | null>(null);
+  const repoMutationSeqRef = useRef(0);
 
   const runSilentFetch = useCallback(
     async (targetRepoPath?: string) => {
@@ -436,9 +451,10 @@ export function App() {
       }
       silentFetchingRef.current = true;
       setAutoFetching(true);
+      const seqBefore = repoMutationSeqRef.current;
       try {
         const info = await invoke<RepoInfo>("fetch_repo_cmd", { repoPath: path });
-        if (repoPathRef.current !== path) return;
+        if (repoPathRef.current !== path || repoMutationSeqRef.current !== seqBefore) return;
         const now = Date.now();
         lastFetchedAtRef.current = now;
         setLastFetchedAt(now);
@@ -1785,6 +1801,7 @@ export function App() {
                   refreshToken={refreshToken}
                   disabled={repo.isMerging || repo.isRebasing}
                   onRepoUpdated={(nextRepo, msg) => {
+                    repoMutationSeqRef.current += 1;
                     setRepo(nextRepo);
                     setError(null);
                     if (msg) setNotice(msg);
@@ -1806,10 +1823,18 @@ export function App() {
                   disabled={repo.isMerging || repo.isRebasing}
                   onPush={() => handlePushBranch(false)}
                   onRepoUpdated={(nextRepo, msg) => {
+                    repoMutationSeqRef.current += 1;
                     setRepo(nextRepo);
                     setError(null);
                     if (msg) setNotice(msg);
                     bumpRefresh();
+                  }}
+                  onChangesCountChange={(count) => {
+                    setRepo((prev) =>
+                      prev && prev.path === repo.path && prev.changesCount !== count
+                        ? { ...prev, changesCount: count }
+                        : prev
+                    );
                   }}
                   onMergeResult={applyMergeResult}
                   onError={(err) => setError(err)}
@@ -2196,6 +2221,10 @@ export function App() {
           }}
           onClose={() => setSkillModalOpen(false)}
         />
+      )}
+
+      {updateModal && (
+        <UpdateModal state={updateModal} onUpdateState={setUpdateModal} />
       )}
 
       {globalAiSettingsOpen && (

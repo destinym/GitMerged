@@ -72,6 +72,7 @@ interface CommitViewProps {
   disabled: boolean;
   onPush: () => Promise<void>;
   onRepoUpdated: (repo: RepoInfo, notice?: string) => void;
+  onChangesCountChange?: (count: number) => void;
   onMergeResult: (result: MergeResult) => Promise<void>;
   onError: (err: string) => void;
 }
@@ -85,6 +86,7 @@ export function CommitView({
   disabled,
   onPush,
   onRepoUpdated,
+  onChangesCountChange,
   onMergeResult,
   onError,
 }: CommitViewProps) {
@@ -118,6 +120,7 @@ export function CommitView({
   const [commitClarify, setCommitClarify] = useState<AiCommitGenResult | null>(null);
   const [clarifyAnswer, setClarifyAnswer] = useState("");
   const [clarifyCloseTask, setClarifyCloseTask] = useState(false);
+  const [clarifyDraft, setClarifyDraft] = useState("");
   const commitProgress = useAiProgress();
   const reviewProgress = useAiProgress();
 
@@ -217,13 +220,19 @@ export function CommitView({
         progress: progressChannel,
       });
       if (result.status === "needs_input") {
+        const defaultAnswer = result.options[0] ?? "";
         setCommitClarify(result);
-        setClarifyAnswer(result.options[0] ?? "");
+        setClarifyAnswer(defaultAnswer);
         setClarifyCloseTask(false);
+        const initialDraft = result.message.trim()
+          ? tryApplyClarifyLocally(result, defaultAnswer, false, result.message) ?? result.message
+          : "";
+        setClarifyDraft(initialDraft);
       } else {
         setCommitClarify(null);
         setClarifyAnswer("");
         setClarifyCloseTask(false);
+        setClarifyDraft("");
         setMessage(result.message);
       }
     } catch (e) {
@@ -237,19 +246,36 @@ export function CommitView({
   const isNoTaskChoice = (raw: string) =>
     /^(不关联|无关联|无需关联|no\s*task|none|skip)/i.test(raw.trim());
 
+  const stripTaskTrailers = (text: string, linkFmt: string, closeFmt: string): string => {
+    const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    let out = text.replace(/\n*(?:RELEVANTS|CLOSES)\s*:[^\n]*/gi, "");
+    for (const fmt of [linkFmt, closeFmt]) {
+      const trimmed = fmt.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\{id\}/g).map(escapeRegExp);
+      if (parts.length >= 2) {
+        const pattern = new RegExp(`\\n*${parts.join("[^\\n]+")}`, "gi");
+        out = out.replace(pattern, "");
+      }
+    }
+    return out.trimEnd();
+  };
+
   const tryApplyClarifyLocally = (
     clarify: AiCommitGenResult,
     rawAnswer: string,
-    closeTask: boolean
+    closeTask: boolean,
+    baseMessage?: string
   ): string | null => {
-    const draft = clarify.message.trim();
+    const draft = (baseMessage ?? clarify.message).trim();
     const ans = rawAnswer.trim();
     if (!draft || !ans) return null;
 
+    const linkFmt = (clarify.linkFormat || "RELEVANTS: {id}").trim();
+    const closeFmt = (clarify.closeFormat || "CLOSES: {id}").trim();
+
     // Strip any existing trailer lines from draft so we don't duplicate
-    const cleanedDraft = draft
-      .replace(/\n*(?:RELEVANTS|CLOSES)\s*:[^\n]*/gi, "")
-      .trimEnd();
+    const cleanedDraft = stripTaskTrailers(draft, linkFmt, closeFmt);
 
     if (isNoTaskChoice(ans)) {
       return cleanedDraft;
@@ -263,8 +289,6 @@ export function CommitView({
     }
 
     let taskId = match[1];
-    const linkFmt = (clarify.linkFormat || "RELEVANTS: {id}").trim();
-    const closeFmt = (clarify.closeFormat || "CLOSES: {id}").trim();
 
     // Ensure `#` prefix for numeric/RDM IDs when template doesn't already include `#{id}`
     if (!taskId.startsWith("#") && /^\d+(?:-\d+)?$/.test(taskId) && !linkFmt.includes("#{id}")) {
@@ -285,14 +309,55 @@ export function CommitView({
     return `${cleanedDraft}\n\n${linkLine}`;
   };
 
+  const closeClarifyModal = () => {
+    setCommitClarify(null);
+    setClarifyAnswer("");
+    setClarifyCloseTask(false);
+    setClarifyDraft("");
+  };
+
+  const handleClarifyAnswerChange = (nextAnswer: string) => {
+    setClarifyAnswer(nextAnswer);
+    if (!commitClarify) return;
+    setClarifyDraft((prev) => {
+      const base = prev.trim() ? prev : commitClarify.message;
+      const updated = tryApplyClarifyLocally(commitClarify, nextAnswer, clarifyCloseTask, base);
+      return updated ?? prev;
+    });
+  };
+
+  const handleClarifyCloseTaskChange = (nextClose: boolean) => {
+    setClarifyCloseTask(nextClose);
+    if (!commitClarify) return;
+    setClarifyDraft((prev) => {
+      const base = prev.trim() ? prev : commitClarify.message;
+      const updated = tryApplyClarifyLocally(commitClarify, clarifyAnswer, nextClose, base);
+      return updated ?? prev;
+    });
+  };
+
+  const canApplyClarifyLocally = Boolean(
+    commitClarify &&
+      ((clarifyAnswer.trim() &&
+        tryApplyClarifyLocally(
+          commitClarify,
+          clarifyAnswer,
+          clarifyCloseTask,
+          clarifyDraft.trim() ? clarifyDraft : commitClarify.message
+        ) !== null) ||
+        (!clarifyAnswer.trim() && clarifyDraft.trim()))
+  );
+
   const handleConfirmClarify = () => {
-    if (!commitClarify || !clarifyAnswer.trim() || generatingAi) return;
-    const localResult = tryApplyClarifyLocally(commitClarify, clarifyAnswer, clarifyCloseTask);
-    if (localResult !== null) {
-      setMessage(localResult);
-      setCommitClarify(null);
-      setClarifyAnswer("");
-      setClarifyCloseTask(false);
+    if (!commitClarify || generatingAi) return;
+    if (!clarifyAnswer.trim() && !clarifyDraft.trim()) return;
+    if (canApplyClarifyLocally) {
+      const finalMsg =
+        clarifyDraft.trim() ||
+        tryApplyClarifyLocally(commitClarify, clarifyAnswer, clarifyCloseTask) ||
+        commitClarify.message.trim();
+      setMessage(finalMsg);
+      closeClarifyModal();
       return;
     }
     const raw = clarifyAnswer.trim();
@@ -392,6 +457,7 @@ export function CommitView({
     try {
       const list = await invoke<WorkingChangeEntry[]>("working_changes", { repoPath });
       setChanges(list);
+      onChangesCountChange?.(list.length);
       setCheckedPaths((prev) => {
         if (prev.size === 0) {
           return new Set(list.map((c) => c.path));
@@ -557,7 +623,11 @@ export function CommitView({
       setMessage("");
       setAmend(false);
       setCheckedPaths(new Set());
-      onRepoUpdated(result.repo, result.message);
+      commitProgress.clear();
+      onRepoUpdated(result.repo, result.pushError ? undefined : result.message);
+      if (result.pushError) {
+        onError(result.pushError);
+      }
       await loadChanges();
     } catch (e) {
       onError(String(e));
@@ -1056,7 +1126,7 @@ export function CommitView({
         <div
           className="modal-backdrop"
           onClick={() => {
-            if (!generatingAi) setCommitClarify(null);
+            if (!generatingAi) closeClarifyModal();
           }}
         >
           <div className="modal-card modal-lg" onClick={(e) => e.stopPropagation()}>
@@ -1068,7 +1138,7 @@ export function CommitView({
               <button
                 className="icon-btn"
                 disabled={generatingAi}
-                onClick={() => setCommitClarify(null)}
+                onClick={closeClarifyModal}
               >
                 <X size={14} />
               </button>
@@ -1083,7 +1153,7 @@ export function CommitView({
                       key={opt}
                       type="button"
                       className={`clarify-option-btn ${clarifyAnswer === opt ? "is-selected" : ""}`}
-                      onClick={() => setClarifyAnswer(opt)}
+                      onClick={() => handleClarifyAnswerChange(opt)}
                     >
                       {opt}
                     </button>
@@ -1098,15 +1168,15 @@ export function CommitView({
                   type="text"
                   autoFocus
                   value={clarifyAnswer}
-                  onChange={(e) => setClarifyAnswer(e.target.value)}
+                  onChange={(e) => handleClarifyAnswerChange(e.target.value)}
                   placeholder={t("ai.clarifyInputPlaceholder")}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && clarifyAnswer.trim() && !generatingAi) {
+                    if (e.key === "Enter" && (clarifyAnswer.trim() || clarifyDraft.trim()) && !generatingAi) {
                       e.preventDefault();
                       handleConfirmClarify();
                     }
                     if (e.key === "Escape" && !generatingAi) {
-                      setCommitClarify(null);
+                      closeClarifyModal();
                     }
                   }}
                 />
@@ -1121,7 +1191,7 @@ export function CommitView({
                       role="radio"
                       aria-checked={!clarifyCloseTask}
                       className={`ai-provider-seg-btn ${!clarifyCloseTask ? "is-active" : ""}`}
-                      onClick={() => setClarifyCloseTask(false)}
+                      onClick={() => handleClarifyCloseTaskChange(false)}
                     >
                       <span>{t("ai.clarifyKeepOpen")}</span>
                     </button>
@@ -1130,12 +1200,40 @@ export function CommitView({
                       role="radio"
                       aria-checked={clarifyCloseTask}
                       className={`ai-provider-seg-btn ${clarifyCloseTask ? "is-active" : ""}`}
-                      onClick={() => setClarifyCloseTask(true)}
+                      onClick={() => handleClarifyCloseTaskChange(true)}
                     >
                       <span>{t("ai.clarifyCloseTask")}</span>
                     </button>
                   </div>
                 </div>
+              )}
+
+              {(commitClarify.message.trim() || clarifyDraft.trim()) && (
+                <label className="modal-field">
+                  <span className="modal-label">{t("ai.clarifyMessageLabel")}</span>
+                  <textarea
+                    className="modal-input ai-textarea"
+                    rows={5}
+                    value={clarifyDraft}
+                    onChange={(e) => setClarifyDraft(e.target.value)}
+                    placeholder={t("ai.clarifyMessagePlaceholder")}
+                    disabled={generatingAi}
+                    onKeyDown={(e) => {
+                      if (
+                        (e.metaKey || e.ctrlKey) &&
+                        e.key === "Enter" &&
+                        (clarifyAnswer.trim() || clarifyDraft.trim()) &&
+                        !generatingAi
+                      ) {
+                        e.preventDefault();
+                        handleConfirmClarify();
+                      }
+                      if (e.key === "Escape" && !generatingAi) {
+                        closeClarifyModal();
+                      }
+                    }}
+                  />
+                </label>
               )}
 
               <AiProgressPanel
@@ -1153,13 +1251,13 @@ export function CommitView({
               >
                 <Terminal size={12} /> {t("skills.runInTerminal")}
               </button>
-              {commitClarify.message && (
+              {!canApplyClarifyLocally && (clarifyDraft.trim() || commitClarify.message.trim()) && (
                 <button
                   className="btn btn-sm"
                   disabled={generatingAi}
                   onClick={() => {
-                    setMessage(commitClarify.message);
-                    setCommitClarify(null);
+                    setMessage((clarifyDraft.trim() || commitClarify.message.trim()));
+                    closeClarifyModal();
                   }}
                 >
                   {t("ai.clarifyUseDraft")}
@@ -1167,13 +1265,13 @@ export function CommitView({
               )}
               <button
                 className="btn btn-sm btn-primary"
-                disabled={generatingAi || !clarifyAnswer.trim()}
+                disabled={generatingAi || (!clarifyAnswer.trim() && !clarifyDraft.trim())}
                 onClick={handleConfirmClarify}
               >
                 {generatingAi ? <RefreshCw size={12} className="spin" /> : <Sparkles size={12} />}{" "}
                 {generatingAi
                   ? t("ai.generating")
-                  : tryApplyClarifyLocally(commitClarify, clarifyAnswer, clarifyCloseTask) !== null
+                  : canApplyClarifyLocally
                     ? t("ai.clarifyApply")
                     : t("ai.clarifyContinue")}
               </button>

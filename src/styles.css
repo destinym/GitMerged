@@ -2238,6 +2238,76 @@ body,
   padding: 2px;
 }
 
+.update-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 4px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.update-status-row.is-ok svg {
+  color: #3fb950;
+}
+
+.update-version-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.update-version-badge.is-new {
+  border-color: rgba(53, 116, 240, 0.55);
+  background: rgba(53, 116, 240, 0.16);
+  color: #6ea8ff;
+}
+
+.update-notes-pre {
+  max-height: 220px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-root);
+}
+
+.update-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-progress-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, #3574f0);
+  transition: width 0.2s ease;
+}
+
+.update-progress-text {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
 .pr-menu {
   position: absolute;
   top: calc(100% + 5px);
