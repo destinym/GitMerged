@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -75,27 +75,20 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # 以后如果买了 Apple Developer 账号，在 GitHub Repo Secrets 里配好下面变量即可自动签名+公证：
-          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          # APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          # APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          # APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tauriScript: bun run tauri
           tagName: v__VERSION__
           releaseName: 'GitMerged v__VERSION__'
           releaseBody: |
             ### Downloads
-            - **macOS (Apple Silicon / M1-M4)**: `*_aarch64.dmg`
-            - **macOS (Intel)**: `*_x64.dmg`
+            - **macOS (Apple Silicon / M1-M4)**: `*_aarch64.dmg` (Signed & Notarized)
+            - **macOS (Intel)**: `*_x64.dmg` (Signed & Notarized)
             - **Windows (x64)**: `*_x64-setup.exe` / `*_x64_en-US.msi`
-
-            > **macOS 首次打开提示**：由于目前尚未进行 Apple 公证，如果系统提示“已损坏”或“无法验证开发者”，请在将应用拖入「应用程序」后执行：
-            > ```bash
-            > xattr -cr /Applications/GitMerged.app
-            > ```
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
