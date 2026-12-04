@@ -231,8 +231,51 @@ pub struct DetectedCli {
     pub available: bool,
 }
 
+fn hide_windows_console(_cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn run_python_script(
+    script_path: &Path,
+    args: &[&str],
+    cwd: &str,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[
+        ("python", &[]),
+        ("py", &["-3"]),
+        ("python3", &[]),
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let candidates: &[(&str, &[&str])] = &[("python3", &[]), ("python", &[])];
+
+    let mut last_err = None;
+    for (bin, prefix) in candidates {
+        let mut cmd = Command::new(bin);
+        hide_windows_console(&mut cmd);
+        cmd.args(*prefix)
+            .arg(script_path)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null());
+        match cmd.output() {
+            Ok(out) => return Ok(out),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "Python executable not found")
+    }))
+}
+
 fn git_command(repo_path: &str) -> Command {
     let mut cmd = Command::new("git");
+    hide_windows_console(&mut cmd);
     cmd.current_dir(repo_path)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1842,13 +1885,7 @@ fn prefetch_rdm_commit_context(repo_path: &str, skill_paths: &[String]) -> Optio
         p.is_file().then_some(p)
     })?;
 
-    let out = Command::new("python3")
-        .arg(&script_path)
-        .arg("prepare-commit")
-        .arg("--cwd")
-        .arg(repo_path)
-        .current_dir(repo_path)
-        .output()
+    let out = run_python_script(&script_path, &["prepare-commit", "--cwd", repo_path], repo_path)
         .ok()?;
     if !out.status.success() {
         return None;
@@ -2436,23 +2473,25 @@ pub fn ai_submit_pr_via_skill(
                 "Creating PR ({current_branch} -> {target}) via {}...",
                 script_path.display()
             ));
-            let py_out = Command::new("python3")
-                .arg(&script_path)
-                .arg("create-pr")
-                .arg("--source")
-                .arg(&current_branch)
-                .arg("--target")
-                .arg(target)
-                .arg("--title")
-                .arg(title)
-                .arg("--desc-file")
-                .arg(&desc_path_str)
-                .current_dir(repo_path)
-                .output();
+            let py_out = run_python_script(
+                &script_path,
+                &[
+                    "create-pr",
+                    "--source",
+                    &current_branch,
+                    "--target",
+                    target,
+                    "--title",
+                    title,
+                    "--desc-file",
+                    &desc_path_str,
+                ],
+                repo_path,
+            );
 
             let _ = fs::remove_file(&desc_path);
 
-            let out = py_out.map_err(|e| format!("Failed to execute python3 rdm_api.py: {e}"))?;
+            let out = py_out.map_err(|e| format!("Failed to execute python rdm_api.py: {e}"))?;
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
 
@@ -2677,11 +2716,14 @@ fn user_shell_command(script: &str) -> Command {
 
 fn cli_binary_exists(bin: &str) -> bool {
     #[cfg(target_os = "windows")]
-    let status = Command::new("where")
-        .arg(bin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let status = {
+        let mut cmd = Command::new("where");
+        hide_windows_console(&mut cmd);
+        cmd.arg(bin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
 
     #[cfg(not(target_os = "windows"))]
     let status = user_shell_command(&format!("command -v {bin} >/dev/null 2>&1"))
@@ -3148,6 +3190,7 @@ fn call_openai_compatible_api(
     let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
 
     let mut cmd = Command::new("curl");
+    hide_windows_console(&mut cmd);
     cmd.args(["-sS", "--max-time", "120", "-X", "POST"]);
     if use_stream {
         cmd.arg("-N");
@@ -3404,6 +3447,7 @@ fn call_anthropic_api(
     let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
 
     let mut cmd = Command::new("curl");
+    hide_windows_console(&mut cmd);
     cmd.args([
         "-sS",
         "--max-time",
@@ -3548,7 +3592,9 @@ fn kill_process_tree(child: &mut std::process::Child) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill")
+        let mut cmd = Command::new("taskkill");
+        hide_windows_console(&mut cmd);
+        let _ = cmd
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3612,6 +3658,7 @@ fn call_ai_cli_in_dir(
             trimmed.to_string()
         };
         let mut c = Command::new("cmd");
+        hide_windows_console(&mut c);
         c.args(["/C", &final_cmd]);
         c
     };
