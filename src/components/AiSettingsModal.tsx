@@ -378,13 +378,18 @@ export function AiSettingsModal({
   onClose,
 }: AiSettingsModalProps) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<"ai" | "templates" | "skills">(initialTab);
+  const [tab, setTab] = useState<"ai" | "templates">(
+    initialTab === "templates" ? "templates" : "ai"
+  );
+  const [skillsExpanded, setSkillsExpanded] = useState<boolean>(initialTab === "skills");
+  const [showSkillAdvanced, setShowSkillAdvanced] = useState(false);
   const [draft, setDraft] = useState<AiCommitConfig>(config);
   const [newName, setNewName] = useState("");
   const [newContent, setNewContent] = useState("");
   const [skills, setSkills] = useState<SkillEntry[]>([]);
   const [loadingSkills, setLoadingSkills] = useState(false);
   const [skillSearch, setSkillSearch] = useState("");
+  const [skillSourceFilter, setSkillSourceFilter] = useState<string>("all");
   const draftSkillScopeKey = getAiSkillScopeKey(draft);
   const [enabledSkillPaths, setEnabledSkillPaths] = useState<string[]>(() =>
     loadEnabledSkillPaths(config)
@@ -397,16 +402,17 @@ export function AiSettingsModal({
   const canUseSkills = supportsSkills(draft);
   const draftSummary = getAiConfigSummary(draft);
 
-  const cliBinOf = (cmd: string) => cmd.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+  const cliBinOf = (cmd?: string) =>
+    ((cmd ?? "").trim().split(/\s+/)[0]?.split(/[\\/]/).pop() ?? "").toLowerCase();
   const isPresetSelected = (patch: Partial<AiCommitConfig>) => {
     if (patch.provider !== draft.provider) return false;
     if (patch.provider === "anthropic") {
-      return (patch.model ?? "").trim() === draft.model.trim();
+      return (patch.model ?? "").trim() === (draft.model ?? "").trim();
     }
-    return (patch.baseUrl ?? "").trim() === draft.baseUrl.trim();
+    return (patch.baseUrl ?? "").trim() === (draft.baseUrl ?? "").trim();
   };
   const isCliSelected = (cli: { command: string }) => {
-    const cur = draft.cliCommand.trim();
+    const cur = (draft.cliCommand ?? "").trim();
     return cur === cli.command || (cliBinOf(cur) !== "" && cliBinOf(cur) === cliBinOf(cli.command));
   };
 
@@ -534,18 +540,14 @@ export function AiSettingsModal({
   };
 
   useEffect(() => {
-    if (canUseSkills) {
-      scanSkills();
-    } else {
-      setSkills([]);
-    }
-  }, [canUseSkills, repoPath]);
+    scanSkills();
+  }, [repoPath]);
 
   useEffect(() => {
-    if (tab === "skills" && canUseSkills) {
+    if (skillsExpanded) {
       scanSkills();
     }
-  }, [tab]);
+  }, [skillsExpanded]);
 
   const handleSaveExtraDirs = () => {
     const dirs = extraDirsText
@@ -598,9 +600,14 @@ export function AiSettingsModal({
     onSaveTemplates(DEFAULT_COMMIT_TEMPLATES);
   };
 
+  const showSkillsSidePanel = tab === "ai" && skillsExpanded;
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card modal-ai" onClick={(e) => e.stopPropagation()}>
+      <div
+        className={`modal-card modal-ai ${showSkillsSidePanel ? "modal-ai-split" : ""}`}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div className="modal-title">
             <Sparkles size={14} className="icon-accent" />
@@ -624,17 +631,12 @@ export function AiSettingsModal({
           >
             <FileText size={12} /> {t("ai.tabTemplates")} ({templates.length})
           </button>
-          <button
-            className={`commit-subtab ${tab === "skills" ? "active" : ""}`}
-            onClick={() => setTab("skills")}
-          >
-            <Zap size={12} /> {t("ai.tabSkills")} ({enabledSkillPaths.length})
-          </button>
         </div>
 
         {tab === "ai" ? (
           <>
-            <div className="modal-body ai-settings-body">
+            <div className="ai-split-body">
+              <div className="modal-body ai-settings-body">
               <div className="modal-field">
                 <span className="modal-label">{t("ai.providerLabel")}</span>
                 <div className="ai-provider-segmented" role="tablist">
@@ -867,9 +869,271 @@ export function AiSettingsModal({
                 />
               </label>
 
+              <div className="ai-bound-skills-box">
+                <div className="tpl-card-head">
+                  <span className="modal-label">
+                    <Zap size={11} style={{ verticalAlign: "-1px", marginRight: "4px" }} />
+                    {t("skills.boundForConfig", { name: draftSummary.label })}
+                  </span>
+                  <button
+                    type="button"
+                    className={`btn-tiny ${skillsExpanded ? "btn-tpl-active" : ""}`}
+                    onClick={() => setSkillsExpanded((v) => !v)}
+                  >
+                    {skillsExpanded ? t("ai.progressCollapse") : t("skills.manageBound")} (
+                    {enabledSkillPaths.length})
+                  </button>
+                </div>
+                {enabledSkillPaths.length === 0 ? (
+                  <div className="skill-vars-hint">{t("skills.noneBound")}</div>
+                ) : (
+                  <div className="ai-bound-skill-chips">
+                    {enabledSkillPaths.map((p) => {
+                      const entry = skills.find((s) => s.path === p);
+                      const fallbackName =
+                        p.split(/[\\/]/).slice(-2, -1)[0] || p.split(/[\\/]/).pop() || p;
+                      return (
+                        <span key={p} className="ai-bound-skill-chip" title={p}>
+                          <span>{entry?.name ?? fallbackName}</span>
+                          {entry?.source && (
+                            <span className="ai-bound-skill-src">{entry.source}</span>
+                          )}
+                          <button
+                            type="button"
+                            className="ai-bound-skill-remove"
+                            onClick={() => toggleEnabledSkill(p)}
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               {testResult && (
                 <div className={testResult.ok ? "skill-ok-box" : "skill-error-box"}>
                   {testResult.text}
+                </div>
+              )}
+              </div>
+
+              {showSkillsSidePanel && (
+                <div className="ai-skills-side-panel">
+                  <div className="ai-skills-side-header">
+                    <div className="modal-title">
+                      <Zap size={13} style={{ color: "#f5b95b" }} />
+                      <span>
+                        {t("skills.boundForConfig", { name: draftSummary.label })}
+                      </span>
+                      <span className="skills-count-badge">{enabledSkillPaths.length}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => setSkillsExpanded(false)}
+                      title={t("ai.progressCollapse")}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+
+                  {skills.length > 0 && (() => {
+                    const sourceCounts = new Map<string, number>();
+                    for (const s of skills) {
+                      sourceCounts.set(s.source, (sourceCounts.get(s.source) ?? 0) + 1);
+                    }
+                    const sources = Array.from(sourceCounts.entries());
+                    return (
+                      <div className="skill-source-tabs">
+                        <button
+                          type="button"
+                          className={`btn-tiny ${skillSourceFilter === "all" ? "ai-chip-selected" : ""}`}
+                          onClick={() => setSkillSourceFilter("all")}
+                        >
+                          {t("skills.allTools")} ({skills.length})
+                        </button>
+                        {sources.map(([src, cnt]) => (
+                          <button
+                            key={src}
+                            type="button"
+                            className={`btn-tiny ${skillSourceFilter === src ? "ai-chip-selected" : ""}`}
+                            onClick={() => setSkillSourceFilter(src)}
+                          >
+                            {src} ({cnt})
+                          </button>
+                        ))}
+                      </div>
+                    );
+                  })()}
+
+                  {skills.length > 0 && (
+                    <div className="skill-search-box">
+                      <Search size={12} className="skill-search-icon" />
+                      <input
+                        type="text"
+                        className="skill-search-input"
+                        value={skillSearch}
+                        onChange={(e) => setSkillSearch(e.target.value)}
+                        placeholder={t("skills.searchPlaceholder")}
+                      />
+                      {skillSearch && (
+                        <button
+                          type="button"
+                          className="icon-btn skill-search-clear"
+                          onClick={() => setSkillSearch("")}
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="tpl-list ai-side-skills-list">
+                    {loadingSkills ? (
+                      <div className="empty-hint">
+                        <RefreshCw size={12} className="spin" />
+                      </div>
+                    ) : skills.length === 0 ? (
+                      <div className="empty-hint">{t("skills.empty")}</div>
+                    ) : (() => {
+                      const q = skillSearch.trim().toLowerCase();
+                      const filtered = skills
+                        .filter((s) => {
+                          if (skillSourceFilter !== "all" && s.source !== skillSourceFilter) {
+                            return false;
+                          }
+                          if (!q) return true;
+                          return (
+                            s.name.toLowerCase().includes(q) ||
+                            s.description.toLowerCase().includes(q) ||
+                            s.source.toLowerCase().includes(q) ||
+                            s.path.toLowerCase().includes(q)
+                          );
+                        })
+                        .sort((a, b) => {
+                          const ae = enabledSkillPaths.includes(a.path) ? 0 : 1;
+                          const be = enabledSkillPaths.includes(b.path) ? 0 : 1;
+                          return ae - be;
+                        });
+                      if (filtered.length === 0) {
+                        return <div className="empty-hint">{t("skills.noMatch")}</div>;
+                      }
+                      return filtered.map((s) => {
+                        const isEnabled = enabledSkillPaths.includes(s.path);
+                        return (
+                          <div
+                            key={s.path}
+                            className={`tpl-card ${isEnabled ? "is-active" : ""}`}
+                          >
+                            <div className="tpl-card-head">
+                              <label className="modal-checkbox">
+                                <input
+                                  type="checkbox"
+                                  checked={isEnabled}
+                                  onChange={() => toggleEnabledSkill(s.path)}
+                                />
+                                <span className="tpl-card-name">{s.name}</span>
+                                <span className="tree-count">{s.source}</span>
+                              </label>
+                              <div className="inline-btns">
+                                <button
+                                  type="button"
+                                  className={`btn-tiny ${isEnabled ? "btn-tpl-active" : ""}`}
+                                  onClick={() => toggleEnabledSkill(s.path)}
+                                >
+                                  <Check size={10} />{" "}
+                                  {isEnabled ? t("skills.enabled") : t("skills.enable")}
+                                </button>
+                                {onRunSkill && canUseSkills && (
+                                  <button
+                                    type="button"
+                                    className="btn-tiny"
+                                    onClick={() => {
+                                      onClose();
+                                      onRunSkill(s.path);
+                                    }}
+                                  >
+                                    <Play size={10} /> {t("skills.runNow")}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {s.description && (
+                              <div className="skill-item-desc">{s.description}</div>
+                            )}
+                          </div>
+                        );
+                      });
+                    })()}
+                  </div>
+
+                  <div className="ai-skills-side-footer">
+                    <div className="tpl-card-head">
+                      <button
+                        type="button"
+                        className="btn-tiny"
+                        onClick={() => setShowSkillAdvanced((v) => !v)}
+                      >
+                        {showSkillAdvanced ? t("ai.progressCollapse") : t("skills.extraDirs")} /{" "}
+                        {t("skills.promptTemplateTitle")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-tiny"
+                        onClick={() => scanSkills()}
+                      >
+                        <RefreshCw size={10} /> {t("skills.rescan")}
+                      </button>
+                    </div>
+
+                    {showSkillAdvanced && (
+                      <div className="ai-skills-side-advanced">
+                        <div className="tpl-add-box">
+                          <span className="modal-label">{t("skills.extraDirs")}</span>
+                          <textarea
+                            className="modal-input ai-textarea"
+                            rows={2}
+                            value={extraDirsText}
+                            onChange={(e) => setExtraDirsText(e.target.value)}
+                            placeholder="/path/to/custom/skills"
+                          />
+                          <div className="tpl-add-actions">
+                            <span />
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={handleSaveExtraDirs}
+                            >
+                              <RefreshCw size={11} /> {t("skills.rescan")}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="tpl-add-box">
+                          <div className="tpl-card-head">
+                            <span className="modal-label">{t("skills.promptTemplateTitle")}</span>
+                            <button
+                              type="button"
+                              className="btn-tiny"
+                              disabled={skillPromptTemplate === DEFAULT_SKILL_PROMPT_TEMPLATE}
+                              onClick={handleResetSkillPromptTemplate}
+                            >
+                              <RotateCcw size={10} /> {t("skills.promptTemplateReset")}
+                            </button>
+                          </div>
+                          <div className="skill-vars-hint">{t("skills.promptTemplateVars")}</div>
+                          <textarea
+                            className="modal-input ai-textarea"
+                            rows={4}
+                            value={skillPromptTemplate}
+                            onChange={(e) => handleSkillPromptTemplateChange(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -905,7 +1169,7 @@ export function AiSettingsModal({
               </button>
             </div>
           </>
-        ) : tab === "templates" ? (
+        ) : (
           <div className="modal-body ai-settings-body">
             <div className="tpl-list">
               {templates.map((tpl) => (
@@ -988,161 +1252,6 @@ export function AiSettingsModal({
                 placeholder={t("tpl.prPlaceholder")}
               />
             </div>
-          </div>
-        ) : (
-          <div className="modal-body ai-settings-body">
-            {!canUseSkills ? (
-              <div className="skill-disabled-box">
-                <div className="skill-inject-hint">{t("skills.injectHint")}</div>
-                <button
-                  className="btn btn-sm btn-primary"
-                  onClick={() => {
-                    setTab("ai");
-                  }}
-                >
-                  <Sparkles size={12} /> {t("skills.switchToCli")}
-                </button>
-              </div>
-            ) : (
-              <>
-                <div className="skill-inject-hint">
-                  {t("skills.cliModeHint", { cli: draftSummary.label })}
-                </div>
-
-                {skills.length > 0 && (
-                  <div className="skill-search-box">
-                    <Search size={12} className="skill-search-icon" />
-                    <input
-                      type="text"
-                      className="skill-search-input"
-                      value={skillSearch}
-                      onChange={(e) => setSkillSearch(e.target.value)}
-                      placeholder={t("skills.searchPlaceholder")}
-                    />
-                    {skillSearch && (
-                      <button
-                        type="button"
-                        className="icon-btn skill-search-clear"
-                        onClick={() => setSkillSearch("")}
-                      >
-                        <X size={11} />
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                <div className="tpl-list">
-                  {loadingSkills ? (
-                    <div className="empty-hint">
-                      <RefreshCw size={12} className="spin" />
-                    </div>
-                  ) : skills.length === 0 ? (
-                    <div className="empty-hint">{t("skills.empty")}</div>
-                  ) : (() => {
-                    const q = skillSearch.trim().toLowerCase();
-                    const filtered = skills
-                      .filter((s) => {
-                        if (!q) return true;
-                        return (
-                          s.name.toLowerCase().includes(q) ||
-                          s.description.toLowerCase().includes(q) ||
-                          s.source.toLowerCase().includes(q) ||
-                          s.path.toLowerCase().includes(q)
-                        );
-                      })
-                      .sort((a, b) => {
-                        const ae = enabledSkillPaths.includes(a.path) ? 0 : 1;
-                        const be = enabledSkillPaths.includes(b.path) ? 0 : 1;
-                        return ae - be;
-                      });
-                    if (filtered.length === 0) {
-                      return <div className="empty-hint">{t("skills.noMatch")}</div>;
-                    }
-                    return filtered.map((s) => {
-                      const isEnabled = enabledSkillPaths.includes(s.path);
-                      return (
-                        <div
-                          key={s.path}
-                          className={`tpl-card ${isEnabled ? "is-active" : ""}`}
-                        >
-                          <div className="tpl-card-head">
-                            <label className="modal-checkbox">
-                              <input
-                                type="checkbox"
-                                checked={isEnabled}
-                                onChange={() => toggleEnabledSkill(s.path)}
-                              />
-                              <span className="tpl-card-name">{s.name}</span>
-                              <span className="tree-count">{s.source}</span>
-                            </label>
-                            <div className="inline-btns">
-                              <button
-                                className={`btn-tiny ${isEnabled ? "btn-tpl-active" : ""}`}
-                                onClick={() => toggleEnabledSkill(s.path)}
-                              >
-                                <Check size={10} />{" "}
-                                {isEnabled ? t("skills.enabled") : t("skills.enable")}
-                              </button>
-                              {onRunSkill && (
-                                <button
-                                  className="btn-tiny"
-                                  onClick={() => {
-                                    onClose();
-                                    onRunSkill(s.path);
-                                  }}
-                                >
-                                  <Play size={10} /> {t("skills.runNow")}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          {s.description && (
-                            <div className="skill-item-desc">{s.description}</div>
-                          )}
-                        </div>
-                      );
-                    });
-                  })()}
-                </div>
-
-                <div className="tpl-add-box">
-                  <div className="tpl-card-head">
-                    <span className="modal-label">{t("skills.promptTemplateTitle")}</span>
-                    <button
-                      className="btn-tiny"
-                      disabled={skillPromptTemplate === DEFAULT_SKILL_PROMPT_TEMPLATE}
-                      onClick={handleResetSkillPromptTemplate}
-                    >
-                      <RotateCcw size={10} /> {t("skills.promptTemplateReset")}
-                    </button>
-                  </div>
-                  <div className="skill-vars-hint">{t("skills.promptTemplateVars")}</div>
-                  <textarea
-                    className="modal-input ai-textarea"
-                    rows={8}
-                    value={skillPromptTemplate}
-                    onChange={(e) => handleSkillPromptTemplateChange(e.target.value)}
-                  />
-                </div>
-
-                <div className="tpl-add-box">
-                  <span className="modal-label">{t("skills.extraDirs")}</span>
-                  <textarea
-                    className="modal-input ai-textarea"
-                    rows={2}
-                    value={extraDirsText}
-                    onChange={(e) => setExtraDirsText(e.target.value)}
-                    placeholder="/path/to/custom/skills"
-                  />
-                  <div className="tpl-add-actions">
-                    <span />
-                    <button className="btn btn-sm" onClick={handleSaveExtraDirs}>
-                      <RefreshCw size={11} /> {t("skills.rescan")}
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
           </div>
         )}
       </div>
