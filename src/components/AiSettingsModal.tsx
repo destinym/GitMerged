@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Check, FileText, FolderOpen, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Square, Terminal, Trash2, X, Zap } from "lucide-react";
-import type { AiCommitConfig, AiProvider, CommitTemplate, SkillEntry } from "../types";
+import type { AiCommitConfig, AiProfile, AiProvider, CommitTemplate, SkillEntry } from "../types";
 import { useI18n } from "../i18n";
 
 const AI_CONFIG_KEY = "gitmerged.aiCommitConfig";
@@ -44,6 +44,7 @@ export function saveSkillPromptTemplate(value: string) {
     } else {
       localStorage.setItem(SKILL_PROMPT_TEMPLATE_KEY, value);
     }
+    schedulePersistAiSettingsToDisk();
   } catch {
     // ignore
   }
@@ -60,6 +61,7 @@ export function loadPrTemplate(): string {
 export function savePrTemplate(value: string) {
   try {
     localStorage.setItem(PR_TEMPLATE_KEY, value);
+    schedulePersistAiSettingsToDisk();
   } catch {
     // ignore
   }
@@ -117,20 +119,16 @@ function readEnabledSkillsScopeMap(): Record<string, string[]> {
 
 export function loadEnabledSkillPaths(cfg?: AiCommitConfig): string[] {
   try {
-    const scopeKey = getAiSkillScopeKey(cfg ?? loadAiConfig());
-    const map = readEnabledSkillsScopeMap();
-    if (Object.prototype.hasOwnProperty.call(map, scopeKey)) {
-      const list = map[scopeKey];
-      return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string") : [];
+    const profiles = loadAiProfiles();
+    const activeId = loadActiveAiProfileId();
+    const active = profiles.find((p) => p.id === activeId) ?? profiles[0];
+    if (!cfg || getAiSkillScopeKey(active.config) === getAiSkillScopeKey(cfg)) {
+      return active.enabledSkills;
     }
-    // Migrate legacy global enabled/default skills on first access for a scope
-    const raw = localStorage.getItem(ENABLED_SKILLS_KEY);
-    if (raw !== null) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === "string");
-    }
-    const legacy = localStorage.getItem(DEFAULT_SKILL_KEY);
-    if (legacy) return [legacy];
+    const targetScope = getAiSkillScopeKey(cfg);
+    const matched = profiles.find((p) => getAiSkillScopeKey(p.config) === targetScope);
+    if (matched) return matched.enabledSkills;
+    return loadLegacyEnabledSkillsRaw(cfg);
   } catch {
     // ignore
   }
@@ -139,12 +137,18 @@ export function loadEnabledSkillPaths(cfg?: AiCommitConfig): string[] {
 
 export function saveEnabledSkillPaths(paths: string[], cfg?: AiCommitConfig) {
   try {
-    const scopeKey = getAiSkillScopeKey(cfg ?? loadAiConfig());
     const unique = Array.from(new Set(paths.filter(Boolean)));
-    const map = readEnabledSkillsScopeMap();
-    map[scopeKey] = unique;
-    localStorage.setItem(ENABLED_SKILLS_BY_SCOPE_KEY, JSON.stringify(map));
-    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
+    const profiles = loadAiProfiles();
+    const activeId = loadActiveAiProfileId();
+    const targetScope = cfg ? getAiSkillScopeKey(cfg) : null;
+    const updated = profiles.map((p) => {
+      if (!cfg && p.id === activeId) return { ...p, enabledSkills: unique };
+      if (targetScope && getAiSkillScopeKey(p.config) === targetScope) {
+        return { ...p, enabledSkills: unique };
+      }
+      return p;
+    });
+    saveAiProfilesAndActive(updated, activeId);
   } catch {
     // ignore
   }
@@ -167,6 +171,7 @@ export function saveExtraSkillDirs(dirs: string[]) {
   try {
     localStorage.setItem(EXTRA_SKILL_DIRS_KEY, JSON.stringify(dirs));
     window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
+    schedulePersistAiSettingsToDisk();
   } catch {
     // ignore
   }
@@ -201,7 +206,10 @@ export const DEFAULT_COMMIT_TEMPLATES: CommitTemplate[] = [
   },
 ];
 
-export function loadAiConfig(): AiCommitConfig {
+const AI_PROFILES_KEY = "gitmerged.ai.profiles.v1";
+const ACTIVE_AI_PROFILE_ID_KEY = "gitmerged.ai.activeProfileId.v1";
+
+function loadLegacyAiConfigRaw(): AiCommitConfig {
   try {
     const raw = localStorage.getItem(AI_CONFIG_KEY);
     if (raw) {
@@ -214,12 +222,204 @@ export function loadAiConfig(): AiCommitConfig {
   return { ...DEFAULT_AI_CONFIG };
 }
 
+function loadLegacyEnabledSkillsRaw(cfg: AiCommitConfig): string[] {
+  try {
+    const scopeKey = getAiSkillScopeKey(cfg);
+    const map = readEnabledSkillsScopeMap();
+    if (Object.prototype.hasOwnProperty.call(map, scopeKey)) {
+      const list = map[scopeKey];
+      return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string") : [];
+    }
+    const raw = localStorage.getItem(ENABLED_SKILLS_KEY);
+    if (raw !== null) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === "string");
+    }
+    const legacy = localStorage.getItem(DEFAULT_SKILL_KEY);
+    if (legacy) return [legacy];
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export function loadAiProfiles(): AiProfile[] {
+  try {
+    const raw = localStorage.getItem(AI_PROFILES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((p, idx) => {
+          const cfg: AiCommitConfig = { ...DEFAULT_AI_CONFIG, ...(p?.config ?? {}) };
+          const summary = getAiConfigSummary(cfg);
+          const name =
+            typeof p?.name === "string" && p.name.trim() ? p.name.trim() : summary.label;
+          const enabledSkills = Array.isArray(p?.enabledSkills)
+            ? p.enabledSkills.filter((x: unknown): x is string => typeof x === "string")
+            : [];
+          return {
+            id: typeof p?.id === "string" && p.id ? p.id : `profile-${idx}`,
+            name,
+            config: cfg,
+            enabledSkills,
+          };
+        });
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const legacyCfg = loadLegacyAiConfigRaw();
+  const initial: AiProfile = {
+    id: "profile-default",
+    name: getAiConfigSummary(legacyCfg).label,
+    config: legacyCfg,
+    enabledSkills: loadLegacyEnabledSkillsRaw(legacyCfg),
+  };
+  return [initial];
+}
+
+export function loadActiveAiProfileId(): string {
+  const profiles = loadAiProfiles();
+  try {
+    const saved = localStorage.getItem(ACTIVE_AI_PROFILE_ID_KEY);
+    if (saved && profiles.some((p) => p.id === saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return profiles[0].id;
+}
+
+export function loadActiveAiProfile(): AiProfile {
+  const profiles = loadAiProfiles();
+  const activeId = loadActiveAiProfileId();
+  return profiles.find((p) => p.id === activeId) ?? profiles[0];
+}
+
+export function saveAiProfilesAndActive(profiles: AiProfile[], activeId: string) {
+  try {
+    const safeProfiles = profiles.length > 0 ? profiles : loadAiProfiles();
+    const active = safeProfiles.find((p) => p.id === activeId) ?? safeProfiles[0];
+    localStorage.setItem(AI_PROFILES_KEY, JSON.stringify(safeProfiles));
+    localStorage.setItem(ACTIVE_AI_PROFILE_ID_KEY, active.id);
+    localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(active.config));
+    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
+    schedulePersistAiSettingsToDisk();
+  } catch {
+    // ignore
+  }
+}
+
+interface SharedAiSettingsFile {
+  version: number;
+  profiles?: AiProfile[];
+  activeProfileId?: string;
+  commitTemplates?: CommitTemplate[];
+  activeTemplateId?: string | null;
+  prTemplate?: string;
+  skillPromptTemplate?: string;
+  extraSkillDirs?: string[];
+}
+
+let persistTimer: number | null = null;
+
+function buildSharedSettingsSnapshot(): SharedAiSettingsFile {
+  return {
+    version: 1,
+    profiles: loadAiProfiles(),
+    activeProfileId: loadActiveAiProfileId(),
+    commitTemplates: loadCommitTemplates(),
+    activeTemplateId: loadActiveTemplateId(),
+    prTemplate: loadPrTemplate(),
+    skillPromptTemplate: loadSkillPromptTemplate(),
+    extraSkillDirs: loadExtraSkillDirs(),
+  };
+}
+
+function schedulePersistAiSettingsToDisk() {
+  if (persistTimer !== null) {
+    window.clearTimeout(persistTimer);
+  }
+  persistTimer = window.setTimeout(() => {
+    persistTimer = null;
+    try {
+      const content = JSON.stringify(buildSharedSettingsSnapshot(), null, 2) + "\n";
+      void invoke<string>("save_ai_settings_file_cmd", { content }).catch(() => {
+        // ignore disk write errors in non-Tauri preview
+      });
+    } catch {
+      // ignore
+    }
+  }, 150);
+}
+
+export async function hydrateAiSettingsFromDisk(): Promise<void> {
+  try {
+    const raw = await invoke<string | null>("load_ai_settings_file_cmd");
+    if (raw && raw.trim()) {
+      const data = JSON.parse(raw) as SharedAiSettingsFile;
+      if (Array.isArray(data.profiles) && data.profiles.length > 0) {
+        const activeId =
+          data.activeProfileId && data.profiles.some((p) => p.id === data.activeProfileId)
+            ? data.activeProfileId
+            : data.profiles[0].id;
+        const active = data.profiles.find((p) => p.id === activeId) ?? data.profiles[0];
+        localStorage.setItem(AI_PROFILES_KEY, JSON.stringify(data.profiles));
+        localStorage.setItem(ACTIVE_AI_PROFILE_ID_KEY, activeId);
+        localStorage.setItem(AI_CONFIG_KEY, JSON.stringify({ ...DEFAULT_AI_CONFIG, ...active.config }));
+      }
+      if (Array.isArray(data.commitTemplates) && data.commitTemplates.length > 0) {
+        localStorage.setItem(TEMPLATES_KEY, JSON.stringify(data.commitTemplates));
+      }
+      if (data.activeTemplateId !== undefined) {
+        if (data.activeTemplateId) {
+          localStorage.setItem(ACTIVE_TEMPLATE_KEY, data.activeTemplateId);
+        } else {
+          localStorage.removeItem(ACTIVE_TEMPLATE_KEY);
+        }
+      }
+      if (typeof data.prTemplate === "string") {
+        localStorage.setItem(PR_TEMPLATE_KEY, data.prTemplate);
+      }
+      if (typeof data.skillPromptTemplate === "string") {
+        localStorage.setItem(SKILL_PROMPT_TEMPLATE_KEY, data.skillPromptTemplate);
+      }
+      if (Array.isArray(data.extraSkillDirs)) {
+        localStorage.setItem(EXTRA_SKILL_DIRS_KEY, JSON.stringify(data.extraSkillDirs));
+      }
+      window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
+    } else {
+      // First run: seed shared ~/.config/gitmerged/settings.json from current localStorage
+      const content = JSON.stringify(buildSharedSettingsSnapshot(), null, 2) + "\n";
+      await invoke<string>("save_ai_settings_file_cmd", { content });
+    }
+  } catch {
+    // ignore if running outside Tauri or file is unreadable
+  }
+}
+
+export function setActiveAiProfile(profileId: string): AiProfile | null {
+  const profiles = loadAiProfiles();
+  const target = profiles.find((p) => p.id === profileId);
+  if (!target) return null;
+  saveAiProfilesAndActive(profiles, target.id);
+  return target;
+}
+
+export function loadAiConfig(): AiCommitConfig {
+  return loadActiveAiProfile().config;
+}
+
 export const AI_CONFIG_CHANGED_EVENT = "gitmerged:ai-config-changed";
 
 export function saveAiConfig(cfg: AiCommitConfig) {
   try {
-    localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(cfg));
-    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
+    const profiles = loadAiProfiles();
+    const activeId = loadActiveAiProfileId();
+    const updated = profiles.map((p) => (p.id === activeId ? { ...p, config: cfg } : p));
+    saveAiProfilesAndActive(updated, activeId);
   } catch {
     // ignore
   }
@@ -296,6 +496,7 @@ export function loadCommitTemplates(): CommitTemplate[] {
 export function saveCommitTemplates(list: CommitTemplate[]) {
   try {
     localStorage.setItem(TEMPLATES_KEY, JSON.stringify(list));
+    schedulePersistAiSettingsToDisk();
   } catch {
     // ignore
   }
@@ -313,6 +514,7 @@ export function saveActiveTemplateId(id: string | null) {
   try {
     if (id) localStorage.setItem(ACTIVE_TEMPLATE_KEY, id);
     else localStorage.removeItem(ACTIVE_TEMPLATE_KEY);
+    schedulePersistAiSettingsToDisk();
   } catch {
     // ignore
   }
@@ -383,17 +585,61 @@ export function AiSettingsModal({
   );
   const [skillsExpanded, setSkillsExpanded] = useState<boolean>(initialTab === "skills");
   const [showSkillAdvanced, setShowSkillAdvanced] = useState(false);
-  const [draft, setDraft] = useState<AiCommitConfig>(config);
+  const [profiles, setProfiles] = useState<AiProfile[]>(() => {
+    const list = loadAiProfiles();
+    const activeId = loadActiveAiProfileId();
+    return list.map((p) => (p.id === activeId ? { ...p, config } : p));
+  });
+  const [editingProfileId, setEditingProfileId] = useState<string>(() => loadActiveAiProfileId());
+  const editingProfile =
+    profiles.find((p) => p.id === editingProfileId) ?? profiles[0];
+  const draft = editingProfile.config;
+  const enabledSkillPaths = editingProfile.enabledSkills;
+  const setDraft = (
+    updater: AiCommitConfig | ((prev: AiCommitConfig) => AiCommitConfig)
+  ) => {
+    setProfiles((prevList) =>
+      prevList.map((p) => {
+        if (p.id !== editingProfile.id) return p;
+        const nextCfg =
+          typeof updater === "function" ? updater(p.config) : updater;
+        return { ...p, config: nextCfg };
+      })
+    );
+  };
+  const setEditingProfileName = (name: string) => {
+    setProfiles((prevList) =>
+      prevList.map((p) => (p.id === editingProfile.id ? { ...p, name } : p))
+    );
+  };
+  const handleAddProfile = () => {
+    setTestResult(null);
+    const newId = `profile-${Date.now()}`;
+    const nextCfg: AiCommitConfig = { ...DEFAULT_AI_CONFIG };
+    const newProfile: AiProfile = {
+      id: newId,
+      name: `Profile ${profiles.length + 1}`,
+      config: nextCfg,
+      enabledSkills: [],
+    };
+    setProfiles((prev) => [...prev, newProfile]);
+    setEditingProfileId(newId);
+  };
+  const handleDeleteProfile = (id: string) => {
+    if (profiles.length <= 1) return;
+    setTestResult(null);
+    const remaining = profiles.filter((p) => p.id !== id);
+    setProfiles(remaining);
+    if (editingProfileId === id) {
+      setEditingProfileId(remaining[0].id);
+    }
+  };
   const [newName, setNewName] = useState("");
   const [newContent, setNewContent] = useState("");
   const [skills, setSkills] = useState<SkillEntry[]>([]);
   const [loadingSkills, setLoadingSkills] = useState(false);
   const [skillSearch, setSkillSearch] = useState("");
   const [skillSourceFilter, setSkillSourceFilter] = useState<string>("all");
-  const draftSkillScopeKey = getAiSkillScopeKey(draft);
-  const [enabledSkillPaths, setEnabledSkillPaths] = useState<string[]>(() =>
-    loadEnabledSkillPaths(config)
-  );
   const [prTemplate, setPrTemplate] = useState<string>(loadPrTemplate);
   const [skillPromptTemplate, setSkillPromptTemplate] = useState<string>(loadSkillPromptTemplate);
   const [extraDirsText, setExtraDirsText] = useState<string>(() =>
@@ -483,16 +729,16 @@ export function AiSettingsModal({
     }
   };
 
-  useEffect(() => {
-    setEnabledSkillPaths(loadEnabledSkillPaths(draft));
-  }, [draftSkillScopeKey]);
-
   const toggleEnabledSkill = (path: string) => {
-    setEnabledSkillPaths((prev) => {
-      const next = prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path];
-      saveEnabledSkillPaths(next, draft);
-      return next;
-    });
+    setProfiles((prevList) =>
+      prevList.map((p) => {
+        if (p.id !== editingProfile.id) return p;
+        const nextSkills = p.enabledSkills.includes(path)
+          ? p.enabledSkills.filter((x) => x !== path)
+          : [...p.enabledSkills, path];
+        return { ...p, enabledSkills: nextSkills };
+      })
+    );
   };
   const [detectedClis, setDetectedClis] = useState<
     Array<{ id: string; label: string; command: string; available: boolean }>
@@ -572,10 +818,18 @@ export function AiSettingsModal({
   };
 
   const handleSave = () => {
-    onSaveConfig({
-      ...draft,
-      cliTimeoutSecs: clampCliTimeout(draft.cliTimeoutSecs),
+    const normalizedProfiles = profiles.map((p) => {
+      const cfg: AiCommitConfig = {
+        ...p.config,
+        cliTimeoutSecs: clampCliTimeout(p.config.cliTimeoutSecs),
+      };
+      const name = p.name.trim() || getAiConfigSummary(cfg).label;
+      return { ...p, name, config: cfg };
     });
+    const active =
+      normalizedProfiles.find((p) => p.id === editingProfile.id) ?? normalizedProfiles[0];
+    saveAiProfilesAndActive(normalizedProfiles, active.id);
+    onSaveConfig(active.config);
     onClose();
   };
 
@@ -637,6 +891,63 @@ export function AiSettingsModal({
           <>
             <div className="ai-split-body">
               <div className="modal-body ai-settings-body">
+              <div className="ai-profiles-bar">
+                <div className="tpl-card-head">
+                  <span className="modal-label">{t("ai.profilesLabel")}</span>
+                  <div className="inline-btns">
+                    <button
+                      type="button"
+                      className="btn-tiny"
+                      onClick={handleAddProfile}
+                    >
+                      <Plus size={10} /> {t("ai.profileNew")}
+                    </button>
+                    {profiles.length > 1 && (
+                      <button
+                        type="button"
+                        className="btn-tiny btn-tiny-danger"
+                        onClick={() => handleDeleteProfile(editingProfile.id)}
+                      >
+                        <Trash2 size={10} /> {t("ai.profileDelete")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="ai-preset-chips">
+                  {profiles.map((p) => {
+                    const isCur = p.id === editingProfile.id;
+                    const displayName = p.name.trim() || getAiConfigSummary(p.config).label;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`btn-tiny ${isCur ? "ai-chip-selected" : ""}`}
+                        onClick={() => {
+                          setTestResult(null);
+                          setEditingProfileId(p.id);
+                        }}
+                      >
+                        {isCur && <Check size={10} />}
+                        <span>{displayName}</span>
+                        {p.enabledSkills.length > 0 && (
+                          <span className="tree-count">{p.enabledSkills.length}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="modal-field">
+                <span className="modal-label">{t("ai.profileName")}</span>
+                <input
+                  className="modal-input"
+                  value={editingProfile.name}
+                  onChange={(e) => setEditingProfileName(e.target.value)}
+                  placeholder={t("ai.profileNamePlaceholder")}
+                />
+              </label>
+
               <div className="modal-field">
                 <span className="modal-label">{t("ai.providerLabel")}</span>
                 <div className="ai-provider-segmented" role="tablist">

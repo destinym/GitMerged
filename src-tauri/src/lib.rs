@@ -668,6 +668,52 @@ async fn ai_submit_pr_via_skill_cmd(
     .map_err(|e| format!("Task join error: {e}"))?
 }
 
+fn resolve_shared_settings_path() -> Result<std::path::PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Ok(std::path::PathBuf::from(appdata)
+                .join("gitmerged")
+                .join("settings.json"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return Ok(std::path::PathBuf::from(home)
+            .join(".config")
+            .join("gitmerged")
+            .join("settings.json"));
+    }
+    Err("Cannot determine user config directory.".to_string())
+}
+
+#[tauri::command]
+fn load_ai_settings_file_cmd() -> Result<Option<String>, String> {
+    let path = resolve_shared_settings_path()?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    Ok(Some(content))
+}
+
+#[tauri::command]
+fn save_ai_settings_file_cmd(content: String) -> Result<String, String> {
+    let path = resolve_shared_settings_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, content.as_bytes())
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 async fn run_skill_cmd(
     repo_path: String,
@@ -937,6 +983,8 @@ pub fn run() {
             test_ai_connection_cmd,
             open_create_pr_cmd,
             open_external_url_cmd,
+            load_ai_settings_file_cmd,
+            save_ai_settings_file_cmd,
             run_skill_cmd,
             run_skill_in_terminal_cmd,
         ])

@@ -54,15 +54,19 @@ import {
   AI_CONFIG_CHANGED_EVENT,
   AiSettingsModal,
   getAiConfigSummary,
+  hydrateAiSettingsFromDisk,
   isAiConfigured,
+  loadActiveAiProfile,
   loadActiveTemplateId,
   loadAiConfig,
+  loadAiProfiles,
   loadCommitTemplates,
   loadEnabledSkillPaths,
   loadPrTemplate,
   saveActiveTemplateId,
   saveAiConfig,
   saveCommitTemplates,
+  setActiveAiProfile,
   supportsSkills,
 } from "./components/AiSettingsModal";
 import { ResizeHandle, usePersistedSize } from "./components/ResizeHandle";
@@ -327,12 +331,16 @@ export function App() {
   const [updateModal, setUpdateModal] = useState<UpdateModalState | null>(null);
 
   useEffect(() => {
+    void hydrateAiSettingsFromDisk();
     const timer = window.setTimeout(() => {
       void runUpdateCheck(true, setUpdateModal);
     }, 3000);
     return () => window.clearTimeout(timer);
   }, []);
   const [aiConfig, setAiConfig] = useState(loadAiConfig);
+  const [aiProfiles, setAiProfiles] = useState(loadAiProfiles);
+  const [activeAiProfile, setActiveAiProfileState] = useState(loadActiveAiProfile);
+  const [aiMenuOpen, setAiMenuOpen] = useState(false);
   const [enabledSkillsCount, setEnabledSkillsCount] = useState<number>(() =>
     loadEnabledSkillPaths().length
   );
@@ -342,6 +350,8 @@ export function App() {
   useEffect(() => {
     const sync = () => {
       setAiConfig(loadAiConfig());
+      setAiProfiles(loadAiProfiles());
+      setActiveAiProfileState(loadActiveAiProfile());
       setEnabledSkillsCount(loadEnabledSkillPaths().length);
     };
     window.addEventListener(AI_CONFIG_CHANGED_EVENT, sync);
@@ -403,12 +413,13 @@ export function App() {
   } | null>(null);
 
   useEffect(() => {
-    if (!contextMenu && !repoMenuOpen && !autoFetchMenuOpen && !prMenuOpen) return;
+    if (!contextMenu && !repoMenuOpen && !autoFetchMenuOpen && !prMenuOpen && !aiMenuOpen) return;
     const close = () => {
       setContextMenu(null);
       setRepoMenuOpen(false);
       setAutoFetchMenuOpen(false);
       setPrMenuOpen(false);
+      setAiMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
@@ -419,7 +430,7 @@ export function App() {
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [contextMenu, repoMenuOpen, autoFetchMenuOpen, prMenuOpen]);
+  }, [contextMenu, repoMenuOpen, autoFetchMenuOpen, prMenuOpen, aiMenuOpen]);
 
   const bumpRefresh = useCallback(() => setRefreshToken((n) => n + 1), []);
 
@@ -1688,21 +1699,79 @@ export function App() {
                   </div>
                 )}
               </div>
-              <button
-                className={`lang-btn ai-engine-btn has-tooltip tooltip-right ${
-                  aiSummary.configured ? "is-on" : ""
-                }`}
-                onClick={() => setGlobalAiSettingsOpen(true)}
-                data-tooltip={
-                  aiSummary.configured
-                    ? t("ai.currentEngine", { name: aiSummary.detail })
-                    : t("ai.settingsBtn")
-                }
+              <div
+                className="autofetch-wrap"
+                onClick={(e) => e.stopPropagation()}
                 style={{ marginRight: "6px" }}
               >
-                <Settings size={12} />
-                <span>{aiSummary.configured ? aiSummary.label : "AI"}</span>
-              </button>
+                <button
+                  className={`lang-btn ai-engine-btn has-tooltip tooltip-right ${
+                    aiSummary.configured ? "is-on" : ""
+                  }`}
+                  onClick={() => {
+                    setContextMenu(null);
+                    setRepoMenuOpen(false);
+                    setAutoFetchMenuOpen(false);
+                    setPrMenuOpen(false);
+                    setAiMenuOpen((v) => !v);
+                  }}
+                  data-tooltip={
+                    aiSummary.configured
+                      ? t("ai.currentEngine", { name: aiSummary.detail })
+                      : t("ai.settingsBtn")
+                  }
+                >
+                  <Settings size={12} />
+                  <span>
+                    {aiSummary.configured
+                      ? activeAiProfile.name || aiSummary.label
+                      : "AI"}
+                  </span>
+                  <ChevronDown size={11} className="muted-icon" />
+                </button>
+                {aiMenuOpen && (
+                  <div className="autofetch-menu ai-profile-menu">
+                    <div className="repo-dropdown-header">{t("ai.profileMenuHeader")}</div>
+                    {aiProfiles.map((p) => {
+                      const isCur = p.id === activeAiProfile.id;
+                      const label = p.name.trim() || getAiConfigSummary(p.config).label;
+                      return (
+                        <button
+                          key={p.id}
+                          className={`context-menu-item ${isCur ? "autofetch-active" : ""}`}
+                          onClick={() => {
+                            setAiMenuOpen(false);
+                            const switched = setActiveAiProfile(p.id);
+                            if (switched) {
+                              setNotice(t("ai.profileSwitched", { name: label }));
+                            }
+                          }}
+                        >
+                          <Check
+                            size={12}
+                            className={isCur ? "icon-accent" : "icon-placeholder"}
+                          />
+                          <span className="ai-profile-menu-name">{label}</span>
+                          {p.enabledSkills.length > 0 && (
+                            <span className="tree-count">{p.enabledSkills.length}</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                    <div className="context-menu-sep" />
+                    <button
+                      className="context-menu-item"
+                      onClick={() => {
+                        setAiMenuOpen(false);
+                        setGlobalAiSettingsOpen(true);
+                      }}
+                    >
+                      <Settings size={12} />
+                      <span>{t("ai.profileManage")}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 className={`lang-btn skills-trigger-btn has-tooltip tooltip-right ${
                   canUseSkills && enabledSkillsCount > 0 ? "is-on" : ""

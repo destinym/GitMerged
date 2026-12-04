@@ -99,6 +99,13 @@ export interface AiCommitConfig {
   cliTimeoutSecs?: number;
 }
 
+export interface AiProfile {
+  id: string;
+  name: string;
+  config: AiCommitConfig;
+  enabledSkills: string[];
+}
+
 export interface AiCommitGenResult {
   status: "ready" | "needs_input";
   message: string;

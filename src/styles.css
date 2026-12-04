@@ -2254,6 +2254,28 @@ body,
   background: var(--bg-elevated);
 }
 
+.ai-profiles-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.ai-profile-menu {
+  min-width: 220px;
+}
+
+.ai-profile-menu-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
 .ai-bound-skill-chips {
   display: flex;
   flex-wrap: wrap;
