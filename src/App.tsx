@@ -344,7 +344,6 @@ export function App() {
   };
   const [updateModal, setUpdateModal] = useState<UpdateModalState | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
-  const dismissedUpdateVersionRef = useRef<string | null>(null);
   const lastUpdateCheckAtRef = useRef<number>(0);
   const updateCheckInFlightRef = useRef<boolean>(false);
 
@@ -363,7 +362,7 @@ export function App() {
         onAvailable: (upd) => {
           setAvailableUpdate(upd);
         },
-        shouldOpenModal: (upd) => dismissedUpdateVersionRef.current !== upd.version,
+        shouldOpenModal: () => false,
       });
       if (outcome !== "error") {
         lastUpdateCheckAtRef.current = Date.now();
@@ -1346,20 +1345,6 @@ export function App() {
               <circle cx="512" cy="730" r="40" fill="#1e2027" />
             </svg>
             <span className="brand-name">GitMerged</span>
-            {!repo && availableUpdate && (
-              <button
-                className="lang-btn update-available-btn has-tooltip"
-                onClick={() =>
-                  setUpdateModal({ status: "available", update: availableUpdate })
-                }
-                data-tooltip={t("update.badgeTooltip", {
-                  version: availableUpdate.version,
-                })}
-              >
-                <Sparkles size={11} />
-                <span>{t("update.badge", { version: availableUpdate.version })}</span>
-              </button>
-            )}
           </div>
           <button
             className="icon-btn has-tooltip tooltip-right"
@@ -1637,6 +1622,26 @@ export function App() {
             </div>
           </div>
         )}
+
+        {availableUpdate && (
+          <div className="sidebar-update-footer">
+            <button
+              className="sidebar-update-btn has-tooltip"
+              onClick={() =>
+                setUpdateModal({ status: "available", update: availableUpdate })
+              }
+              data-tooltip={t("update.badgeTooltip", {
+                version: availableUpdate.version,
+              })}
+            >
+              <span className="sidebar-update-dot" aria-hidden="true" />
+              <Sparkles size={13} className="sidebar-update-icon" />
+              <span className="sidebar-update-text">
+                {t("update.sidebarBanner", { version: availableUpdate.version })}
+              </span>
+            </button>
+          </div>
+        )}
       </aside>
           <ResizeHandle
             direction="horizontal"
@@ -1657,6 +1662,20 @@ export function App() {
                 data-tooltip={t("layout.toggleSidebar")}
               >
                 <PanelLeftOpen size={15} />
+              </button>
+            )}
+            {sidebarCollapsed && availableUpdate && (
+              <button
+                className="lang-btn update-available-btn repo-tab-update-btn has-tooltip"
+                onClick={() =>
+                  setUpdateModal({ status: "available", update: availableUpdate })
+                }
+                data-tooltip={t("update.badgeTooltip", {
+                  version: availableUpdate.version,
+                })}
+              >
+                <Sparkles size={11} />
+                <span>{t("update.badge", { version: availableUpdate.version })}</span>
               </button>
             )}
             <div className="repo-tabs-scroll">
@@ -1788,13 +1807,30 @@ export function App() {
           <>
             <div className="top-tabs">
               {sidebarCollapsed && openRepoTabs.length === 0 && (
-                <button
-                  className="icon-btn sidebar-toggle-btn has-tooltip"
-                  onClick={toggleSidebar}
-                  data-tooltip={t("layout.toggleSidebar")}
-                >
-                  <PanelLeftOpen size={15} />
-                </button>
+                <>
+                  <button
+                    className="icon-btn sidebar-toggle-btn has-tooltip"
+                    onClick={toggleSidebar}
+                    data-tooltip={t("layout.toggleSidebar")}
+                  >
+                    <PanelLeftOpen size={15} />
+                  </button>
+                  {availableUpdate && (
+                    <button
+                      className="lang-btn update-available-btn has-tooltip"
+                      onClick={() =>
+                        setUpdateModal({ status: "available", update: availableUpdate })
+                      }
+                      data-tooltip={t("update.badgeTooltip", {
+                        version: availableUpdate.version,
+                      })}
+                      style={{ marginRight: "6px" }}
+                    >
+                      <Sparkles size={11} />
+                      <span>{t("update.badge", { version: availableUpdate.version })}</span>
+                    </button>
+                  )}
+                </>
               )}
               <button
                 className={`top-tab ${activeTab === "log" ? "active" : ""}`}
@@ -2071,21 +2107,6 @@ export function App() {
                   </div>
                 )}
               </div>
-              {availableUpdate && (
-                <button
-                  className="lang-btn update-available-btn has-tooltip tooltip-right"
-                  onClick={() =>
-                    setUpdateModal({ status: "available", update: availableUpdate })
-                  }
-                  data-tooltip={t("update.badgeTooltip", {
-                    version: availableUpdate.version,
-                  })}
-                  style={{ marginLeft: "6px" }}
-                >
-                  <Sparkles size={12} />
-                  <span>{t("update.badge", { version: availableUpdate.version })}</span>
-                </button>
-              )}
             </div>
 
             <div className="tab-body">
@@ -2529,9 +2550,6 @@ export function App() {
           state={updateModal}
           onUpdateState={setUpdateModal}
           onRetry={() => void triggerUpdateCheck(false)}
-          onDismissAvailable={(version) => {
-            dismissedUpdateVersionRef.current = version;
-          }}
         />
       )}
 
