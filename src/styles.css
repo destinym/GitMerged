@@ -2283,6 +2283,18 @@ body,
   margin-top: 2px;
 }
 
+.ai-test-result-bar {
+  padding: 0 16px 10px;
+  flex-shrink: 0;
+}
+
+.ai-test-result-bar .skill-ok-box,
+.ai-test-result-bar .skill-error-box {
+  max-height: 96px;
+  overflow-y: auto;
+  word-break: break-word;
+}
+
 .ai-profile-menu {
   min-width: 220px;
 }

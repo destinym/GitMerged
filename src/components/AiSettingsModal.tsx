@@ -1230,12 +1230,6 @@ export function AiSettingsModal({
                   </div>
                 )}
               </div>
-
-              {testResult && (
-                <div className={testResult.ok ? "skill-ok-box" : "skill-error-box"}>
-                  {testResult.text}
-                </div>
-              )}
               </div>
 
               {showSkillsSidePanel && (
@@ -1456,6 +1450,13 @@ export function AiSettingsModal({
                 </div>
               )}
             </div>
+            {testResult && (
+              <div className="ai-test-result-bar">
+                <div className={testResult.ok ? "skill-ok-box" : "skill-error-box"}>
+                  {testResult.text}
+                </div>
+              </div>
+            )}
             <div className="modal-footer">
               <div className="inline-btns" style={{ marginRight: "auto" }}>
                 <button
