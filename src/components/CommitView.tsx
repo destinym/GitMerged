@@ -113,6 +113,7 @@ export function CommitView({
   const [activeTemplateId, setActiveTemplateId] = useState<string | null>(loadActiveTemplateId);
   const [tplMenuOpen, setTplMenuOpen] = useState(false);
   const [aiModalTab, setAiModalTab] = useState<"ai" | "templates" | "skills" | null>(null);
+  const [aiModalNotice, setAiModalNotice] = useState<string | null>(null);
   const [generatingAi, setGeneratingAi] = useState(false);
   const [reviewingAi, setReviewingAi] = useState(false);
   const [reviewOutput, setReviewOutput] = useState<string | null>(null);
@@ -199,7 +200,7 @@ export function CommitView({
     const freshConfig = loadAiConfig();
     setAiConfig(freshConfig);
     if (!isAiConfigured(freshConfig)) {
-      onError(t("ai.notConfigured"));
+      setAiModalNotice(t("ai.setupGuide"));
       setAiModalTab("ai");
       return;
     }
@@ -397,7 +398,7 @@ export function CommitView({
     const freshConfig = loadAiConfig();
     setAiConfig(freshConfig);
     if (!isAiConfigured(freshConfig)) {
-      onError(t("ai.notConfigured"));
+      setAiModalNotice(t("ai.setupGuide"));
       setAiModalTab("ai");
       return;
     }
@@ -1088,6 +1089,7 @@ export function CommitView({
       {aiModalTab && (
         <AiSettingsModal
           initialTab={aiModalTab}
+          notice={aiModalNotice}
           repoPath={repoPath}
           config={aiConfig}
           templates={templates}
@@ -1096,7 +1098,10 @@ export function CommitView({
           onSaveTemplates={handleSaveTemplates}
           onApplyTemplate={(tpl) => handleApplyTemplate(tpl)}
           onRunSkill={(p) => setSkillRunnerPath(p)}
-          onClose={() => setAiModalTab(null)}
+          onClose={() => {
+            setAiModalTab(null);
+            setAiModalNotice(null);
+          }}
         />
       )}
 

@@ -42,6 +42,7 @@ interface BranchCompareViewProps {
   mergingTarget: string | null;
   refreshToken: number;
   onMerge: (targetBranch: string) => Promise<void>;
+  onOpenAiSettings?: (notice?: string) => void;
 }
 
 export function BranchCompareView({
@@ -51,6 +52,7 @@ export function BranchCompareView({
   mergingTarget,
   refreshToken,
   onMerge,
+  onOpenAiSettings,
 }: BranchCompareViewProps) {
   const { t } = useI18n();
   const [filesWidth, setFilesWidth] = usePersistedSize(
@@ -78,7 +80,11 @@ export function BranchCompareView({
     if (generatingPr) return;
     const cfg = loadAiConfig();
     if (!isAiConfigured(cfg)) {
-      setError(t("ai.notConfigured"));
+      if (onOpenAiSettings) {
+        onOpenAiSettings(t("ai.setupGuide"));
+      } else {
+        setError(t("ai.notConfigured"));
+      }
       return;
     }
     setError(null);

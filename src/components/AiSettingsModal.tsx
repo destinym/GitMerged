@@ -522,6 +522,7 @@ export function saveActiveTemplateId(id: string | null) {
 
 interface AiSettingsModalProps {
   initialTab?: "ai" | "templates" | "skills";
+  notice?: string | null;
   repoPath?: string;
   config: AiCommitConfig;
   templates: CommitTemplate[];
@@ -569,6 +570,7 @@ const ANTHROPIC_PRESETS: Array<{ label: string; patch: Partial<AiCommitConfig> }
 
 export function AiSettingsModal({
   initialTab = "ai",
+  notice = null,
   repoPath,
   config,
   templates,
@@ -891,6 +893,12 @@ export function AiSettingsModal({
           <>
             <div className="ai-split-body">
               <div className="modal-body ai-settings-body">
+              {notice && (
+                <div className="ai-setup-guide-banner">
+                  <Sparkles size={13} />
+                  <span>{notice}</span>
+                </div>
+              )}
               <div className="ai-profiles-bar">
                 <div className="tpl-card-head">
                   <span className="modal-label">{t("ai.profilesLabel")}</span>

@@ -328,6 +328,11 @@ export function App() {
   const prAiProgress = useAiProgress();
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [globalAiSettingsOpen, setGlobalAiSettingsOpen] = useState(false);
+  const [globalAiSettingsNotice, setGlobalAiSettingsNotice] = useState<string | null>(null);
+  const openGlobalAiSettings = (guideNotice?: string) => {
+    setGlobalAiSettingsNotice(guideNotice ?? null);
+    setGlobalAiSettingsOpen(true);
+  };
   const [updateModal, setUpdateModal] = useState<UpdateModalState | null>(null);
 
   useEffect(() => {
@@ -982,7 +987,7 @@ export function App() {
     setPrMenuOpen(false);
     const cfg = loadAiConfig();
     if (!isAiConfigured(cfg)) {
-      setError(t("ai.notConfigured"));
+      openGlobalAiSettings(t("ai.setupGuide"));
       return;
     }
     setError(null);
@@ -1919,11 +1924,16 @@ export function App() {
                   mergingTarget={mergingTarget}
                   refreshToken={refreshToken}
                   onMerge={handleMergeBranch}
+                  onOpenAiSettings={openGlobalAiSettings}
                 />
               )}
 
               {activeTab === "merge" && mergeData && (
-                <MergeWorkspace data={mergeData} onSave={handleSaveConflict} />
+                <MergeWorkspace
+                  data={mergeData}
+                  onSave={handleSaveConflict}
+                  onOpenAiSettings={openGlobalAiSettings}
+                />
               )}
             </div>
           </>
@@ -2299,6 +2309,7 @@ export function App() {
       {globalAiSettingsOpen && (
         <AiSettingsModal
           initialTab="ai"
+          notice={globalAiSettingsNotice}
           repoPath={repo?.path}
           config={loadAiConfig()}
           templates={loadCommitTemplates()}
@@ -2308,9 +2319,13 @@ export function App() {
           onApplyTemplate={(tpl) => saveActiveTemplateId(tpl.id)}
           onRunSkill={() => {
             setGlobalAiSettingsOpen(false);
+            setGlobalAiSettingsNotice(null);
             setSkillModalOpen(true);
           }}
-          onClose={() => setGlobalAiSettingsOpen(false)}
+          onClose={() => {
+            setGlobalAiSettingsOpen(false);
+            setGlobalAiSettingsNotice(null);
+          }}
         />
       )}
     </div>

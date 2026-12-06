@@ -22,6 +22,7 @@ import { useI18n } from "../i18n";
 interface MergeWorkspaceProps {
   data: ThreeWayMergeData;
   onSave?: (content: string, stage: boolean) => Promise<void>;
+  onOpenAiSettings?: (notice?: string) => void;
 }
 
 function buildResultFromChoices(
@@ -86,7 +87,7 @@ function buildResultFromChoices(
   return { text: outLines.join("\n"), resultRanges };
 }
 
-export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
+export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspaceProps) {
   const { t } = useI18n();
   const [choices, setChoices] = useState<Record<number, HunkChoice>>({});
   const [aiTexts, setAiTexts] = useState<Record<number, string>>({});
@@ -148,7 +149,11 @@ export function MergeWorkspace({ data, onSave }: MergeWorkspaceProps) {
     if (aiResolvingId !== null) return;
     const cfg = loadAiConfig();
     if (!isAiConfigured(cfg)) {
-      setStatusMsg(t("ai.notConfigured"));
+      if (onOpenAiSettings) {
+        onOpenAiSettings(t("ai.setupGuide"));
+      } else {
+        setStatusMsg(t("ai.notConfigured"));
+      }
       return;
     }
     setAiResolvingId(hunk.id);
