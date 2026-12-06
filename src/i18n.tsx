@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { storeGet, storeSet } from "./store";
 
 export type Locale = "zh-CN" | "en";
 
@@ -188,7 +189,13 @@ const zhCN = {
 
   // Git Log View
   "log.title": "Git Log",
-  "log.allBranches": "全部分支",
+  "log.allBranches": "全部分支（含远端）",
+  "log.currentBranchScope": "当前分支",
+  "log.localBranchesScope": "仅本地分支",
+  "log.branchSearchPlaceholder": "搜索分支...",
+  "log.localGroup": "本地分支",
+  "log.remoteGroup": "远端分支",
+  "log.noBranchMatch": "未找到匹配的分支",
   "log.remotePrefix": "[远端] {name}",
   "log.filterPlaceholder": "搜索提交信息、作者、哈希、分支...",
   "log.commitCount": "{count} 条提交",
@@ -253,7 +260,17 @@ const zhCN = {
   "diff.revertHunkConfirm": "确定撤销第 {index} 处改动块？该操作会直接修改工作区文件。",
   "diff.fontSmaller": "缩小代码字号",
   "diff.fontLarger": "放大代码字号",
-  "diff.binaryNotice": "二进制或超大文件，暂不以文本形式渲染",
+  "diff.binaryNotice": "二进制文件，暂不以文本形式渲染",
+  "diff.largeBadge": "大文件快速模式",
+  "diff.lockBadge": "锁文件 / 生成文件",
+  "diff.largeHint": "仅展示变更块（已自动关闭语法高亮与字符级比对以保证流畅）",
+  "diff.largeTruncated": "变更较多，当前仅展示前 {shown} / {total} 处变更块",
+  "diff.largeLineTruncated": "… 超长行已截断",
+  "diff.largeLockCollapsedTitle": "已自动折叠锁文件 / 生成文件差异",
+  "diff.largeLockCollapsedDesc": "避免大型生成文件拖慢界面；点击下方按钮即可按变更块快速查看。",
+  "diff.largeShowHunks": "查看变更块（快速模式）",
+  "diff.largeLoadMore": "加载更多变更块（剩余 {remaining} 块）",
+  "diff.largeShowAll": "展开全部已加载（{count} 块）",
   "diff.imageEmpty": "（无图片）",
   "files.viewTree": "树形目录视图",
   "files.viewFlat": "文件名优先列表",
@@ -652,7 +669,13 @@ const en: Record<TranslationKey, string> = {
 
   // Git Log View
   "log.title": "Git Log",
-  "log.allBranches": "All Branches",
+  "log.allBranches": "All Branches (incl. Remote)",
+  "log.currentBranchScope": "Current Branch",
+  "log.localBranchesScope": "Local Branches Only",
+  "log.branchSearchPlaceholder": "Filter branches...",
+  "log.localGroup": "Local Branches",
+  "log.remoteGroup": "Remote Branches",
+  "log.noBranchMatch": "No matching branches",
   "log.remotePrefix": "[remote] {name}",
   "log.filterPlaceholder": "Filter commits, author, hash, branch...",
   "log.commitCount": "{count} commits",
@@ -717,7 +740,17 @@ const en: Record<TranslationKey, string> = {
   "diff.revertHunkConfirm": "Revert hunk #{index} in working tree?",
   "diff.fontSmaller": "Decrease code font size",
   "diff.fontLarger": "Increase code font size",
-  "diff.binaryNotice": "Binary or oversized file — text diff preview is skipped.",
+  "diff.binaryNotice": "Binary file — text diff preview is skipped.",
+  "diff.largeBadge": "Large File Fast Mode",
+  "diff.lockBadge": "Lock / Generated File",
+  "diff.largeHint": "Showing changed hunks only (syntax highlight & inline diff disabled for speed)",
+  "diff.largeTruncated": "Large diff — showing first {shown} of {total} hunks",
+  "diff.largeLineTruncated": "… long line truncated",
+  "diff.largeLockCollapsedTitle": "Lock / generated file diff collapsed by default",
+  "diff.largeLockCollapsedDesc": "Collapsed to keep the UI responsive. Click below to inspect changed hunks in fast mode.",
+  "diff.largeShowHunks": "Show Changed Hunks (Fast)",
+  "diff.largeLoadMore": "Load More Hunks ({remaining} remaining)",
+  "diff.largeShowAll": "Show All Loaded ({count} hunks)",
   "diff.imageEmpty": "(No image)",
   "files.viewTree": "Tree view",
   "files.viewFlat": "Filename-first flat list",
@@ -941,7 +974,7 @@ const DICTIONARIES: Record<Locale, Record<TranslationKey, string>> = {
 
 function detectInitialLocale(): Locale {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    const saved = storeGet(STORAGE_KEY);
     if (saved === "zh-CN" || saved === "en") return saved;
   } catch {
     // ignore storage errors
@@ -970,7 +1003,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, locale);
+      storeSet(STORAGE_KEY, locale);
     } catch {
       // ignore storage errors
     }

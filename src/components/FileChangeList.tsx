@@ -9,6 +9,7 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { useI18n } from "../i18n";
+import { storeGet, storeSet } from "../store";
 
 export type FileViewMode = "tree" | "flat";
 
@@ -16,7 +17,7 @@ const FILE_VIEW_MODE_KEY = "gitmerged.fileViewMode";
 
 export function loadFileViewMode(): FileViewMode {
   try {
-    const raw = localStorage.getItem(FILE_VIEW_MODE_KEY);
+    const raw = storeGet(FILE_VIEW_MODE_KEY);
     if (raw === "tree" || raw === "flat") return raw;
   } catch {
     // ignore
@@ -26,7 +27,7 @@ export function loadFileViewMode(): FileViewMode {
 
 export function saveFileViewMode(mode: FileViewMode) {
   try {
-    localStorage.setItem(FILE_VIEW_MODE_KEY, mode);
+    storeSet(FILE_VIEW_MODE_KEY, mode);
   } catch {
     // ignore
   }

@@ -65,6 +65,25 @@ pub struct DiffChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LargeDiffLine {
+    pub kind: String, // "context" | "added" | "deleted"
+    pub left_line: Option<usize>,
+    pub right_line: Option<usize>,
+    pub text: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeDiffHunk {
+    pub header: String,
+    pub left_start: usize,
+    pub right_start: usize,
+    pub lines: Vec<LargeDiffLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TwoWayDiffData {
     pub file_path: String,
     pub left_label: String,
@@ -80,6 +99,217 @@ pub struct TwoWayDiffData {
     pub is_image: bool,
     pub left_image_data_url: Option<String>,
     pub right_image_data_url: Option<String>,
+    pub is_large_file: bool,
+    pub is_lock_file: bool,
+    pub left_size: usize,
+    pub right_size: usize,
+    pub added_lines: usize,
+    pub deleted_lines: usize,
+    pub total_hunks: usize,
+    pub hunks_truncated: bool,
+    pub large_hunks: Vec<LargeDiffHunk>,
+}
+
+pub const MAX_LARGE_LINE_CHARS: usize = 1500;
+pub const MAX_LARGE_HUNKS: usize = 250;
+pub const MAX_LARGE_STORED_LINES: usize = 6000;
+
+fn clip_large_line(raw: &str, max_chars: usize) -> (String, bool) {
+    let trimmed = raw.strip_suffix('\r').unwrap_or(raw);
+    let mut iter = trimmed.char_indices();
+    if let Some((byte_idx, _)) = iter.nth(max_chars) {
+        (trimmed[..byte_idx].to_string(), true)
+    } else {
+        (trimmed.to_string(), false)
+    }
+}
+
+fn parse_hunk_header_starts(header: &str) -> (usize, usize) {
+    // Parse "@@ -12,7 +15,9 @@ ..." -> (12, 15)
+    let mut left_start = 1usize;
+    let mut right_start = 1usize;
+    if let Some(rest) = header.strip_prefix("@@ ") {
+        let mut parts = rest.split_whitespace();
+        if let Some(old_part) = parts.next() {
+            if let Some(num) = old_part.strip_prefix('-') {
+                let s = num.split(',').next().unwrap_or("1");
+                if let Ok(v) = s.parse::<usize>() {
+                    left_start = v;
+                }
+            }
+        }
+        if let Some(new_part) = parts.next() {
+            if let Some(num) = new_part.strip_prefix('+') {
+                let s = num.split(',').next().unwrap_or("1");
+                if let Ok(v) = s.parse::<usize>() {
+                    right_start = v;
+                }
+            }
+        }
+    }
+    (left_start, right_start)
+}
+
+pub fn parse_unified_diff_to_large_diff(
+    file_path: String,
+    left_label: String,
+    right_label: String,
+    is_lock_file: bool,
+    left_size: usize,
+    right_size: usize,
+    unified_text: &str,
+) -> TwoWayDiffData {
+    let mut hunks: Vec<LargeDiffHunk> = Vec::new();
+    let mut cur_hunk: Option<LargeDiffHunk> = None;
+    let mut left_no = 0usize;
+    let mut right_no = 0usize;
+    let mut added_lines = 0usize;
+    let mut deleted_lines = 0usize;
+    let mut total_hunks = 0usize;
+    let mut stored_lines = 0usize;
+    let mut hunks_truncated = false;
+    let mut in_hunk = false;
+
+    for raw_line in unified_text.lines() {
+        if raw_line.starts_with("@@ ") {
+            if let Some(h) = cur_hunk.take() {
+                hunks.push(h);
+            }
+            total_hunks += 1;
+            in_hunk = true;
+            let (ls, rs) = parse_hunk_header_starts(raw_line);
+            left_no = ls;
+            right_no = rs;
+            if hunks.len() < MAX_LARGE_HUNKS && stored_lines < MAX_LARGE_STORED_LINES {
+                let (hdr, _) = clip_large_line(raw_line, 240);
+                cur_hunk = Some(LargeDiffHunk {
+                    header: hdr,
+                    left_start: ls,
+                    right_start: rs,
+                    lines: Vec::new(),
+                });
+            } else {
+                hunks_truncated = true;
+            }
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if raw_line.starts_with("\\ No newline") {
+            continue;
+        }
+        if let Some(rest) = raw_line.strip_prefix('+') {
+            added_lines += 1;
+            if let Some(ref mut h) = cur_hunk {
+                if stored_lines < MAX_LARGE_STORED_LINES {
+                    let (text, truncated) = clip_large_line(rest, MAX_LARGE_LINE_CHARS);
+                    h.lines.push(LargeDiffLine {
+                        kind: "added".to_string(),
+                        left_line: None,
+                        right_line: Some(right_no),
+                        text,
+                        truncated,
+                    });
+                    stored_lines += 1;
+                } else {
+                    hunks_truncated = true;
+                }
+            }
+            right_no += 1;
+        } else if let Some(rest) = raw_line.strip_prefix('-') {
+            deleted_lines += 1;
+            if let Some(ref mut h) = cur_hunk {
+                if stored_lines < MAX_LARGE_STORED_LINES {
+                    let (text, truncated) = clip_large_line(rest, MAX_LARGE_LINE_CHARS);
+                    h.lines.push(LargeDiffLine {
+                        kind: "deleted".to_string(),
+                        left_line: Some(left_no),
+                        right_line: None,
+                        text,
+                        truncated,
+                    });
+                    stored_lines += 1;
+                } else {
+                    hunks_truncated = true;
+                }
+            }
+            left_no += 1;
+        } else if let Some(rest) = raw_line.strip_prefix(' ') {
+            if let Some(ref mut h) = cur_hunk {
+                if stored_lines < MAX_LARGE_STORED_LINES {
+                    let (text, truncated) = clip_large_line(rest, MAX_LARGE_LINE_CHARS);
+                    h.lines.push(LargeDiffLine {
+                        kind: "context".to_string(),
+                        left_line: Some(left_no),
+                        right_line: Some(right_no),
+                        text,
+                        truncated,
+                    });
+                    stored_lines += 1;
+                } else {
+                    hunks_truncated = true;
+                }
+            }
+            left_no += 1;
+            right_no += 1;
+        }
+    }
+
+    if let Some(h) = cur_hunk.take() {
+        hunks.push(h);
+    }
+
+    TwoWayDiffData {
+        file_path,
+        left_label,
+        right_label,
+        left_content: String::new(),
+        right_content: String::new(),
+        left_ranges: Vec::new(),
+        right_ranges: Vec::new(),
+        left_inline: Vec::new(),
+        right_inline: Vec::new(),
+        changes: Vec::new(),
+        is_binary: false,
+        is_image: false,
+        left_image_data_url: None,
+        right_image_data_url: None,
+        is_large_file: true,
+        is_lock_file,
+        left_size,
+        right_size,
+        added_lines,
+        deleted_lines,
+        total_hunks,
+        hunks_truncated,
+        large_hunks: hunks,
+    }
+}
+
+pub fn compute_large_diff_from_strings(
+    file_path: String,
+    left_label: String,
+    right_label: String,
+    is_lock_file: bool,
+    left_size: usize,
+    right_size: usize,
+    left_content: &str,
+    right_content: &str,
+) -> TwoWayDiffData {
+    let diff = TextDiff::configure()
+        .algorithm(similar::Algorithm::Patience)
+        .diff_lines(left_content, right_content);
+    let unified = diff.unified_diff().context_radius(3).to_string();
+    parse_unified_diff_to_large_diff(
+        file_path,
+        left_label,
+        right_label,
+        is_lock_file,
+        left_size,
+        right_size,
+        &unified,
+    )
 }
 
 pub fn compute_binary_diff(
@@ -105,6 +335,15 @@ pub fn compute_binary_diff(
         is_image,
         left_image_data_url,
         right_image_data_url,
+        is_large_file: false,
+        is_lock_file: false,
+        left_size: 0,
+        right_size: 0,
+        added_lines: 0,
+        deleted_lines: 0,
+        total_hunks: 0,
+        hunks_truncated: false,
+        large_hunks: Vec::new(),
     }
 }
 
@@ -254,6 +493,15 @@ pub fn compute_two_way_diff(
         is_image: false,
         left_image_data_url: None,
         right_image_data_url: None,
+        is_large_file: false,
+        is_lock_file: false,
+        left_size: 0,
+        right_size: 0,
+        added_lines: 0,
+        deleted_lines: 0,
+        total_hunks: 0,
+        hunks_truncated: false,
+        large_hunks: Vec::new(),
     }
 }
 

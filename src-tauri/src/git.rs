@@ -1,11 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Instant;
 
-use crate::diff3::{compute_binary_diff, compute_two_way_diff, TwoWayDiffData};
+use crate::diff3::{
+    compute_binary_diff, compute_large_diff_from_strings, compute_two_way_diff,
+    parse_unified_diff_to_large_diff, LargeDiffHunk, LargeDiffLine, TwoWayDiffData,
+    MAX_LARGE_LINE_CHARS,
+};
 use crate::logger;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +18,7 @@ use crate::logger;
 pub struct RepoInfo {
     pub path: String,
     pub branch: String,
+    pub head_hash: String,
     pub is_merging: bool,
     pub is_rebasing: bool,
     pub changes_count: usize,
@@ -499,6 +505,203 @@ fn read_git_blob_bytes(repo_path: &str, spec: &str) -> Option<Vec<u8>> {
     }
 }
 
+const LARGE_FILE_BYTES: usize = 600_000;
+const LOCK_FILE_FAST_BYTES: usize = 80_000;
+const LARGE_FILE_LINES: usize = 6_000;
+const MAX_SINGLE_LINE_BYTES: usize = 4_000;
+
+fn is_lock_or_generated_file(file_path: &str) -> bool {
+    let lower = file_path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    matches!(
+        base,
+        "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "cargo.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "poetry.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "uv.lock"
+            | "go.sum"
+            | "podfile.lock"
+    ) || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".js.map")
+        || lower.ends_with(".css.map")
+}
+
+fn read_git_blob_size(repo_path: &str, spec: &str) -> Option<usize> {
+    let out = run_git(repo_path, &["cat-file", "-s", spec]).ok()?;
+    out.trim().parse::<usize>().ok()
+}
+
+fn read_file_head_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(65536));
+    f.by_ref().take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn is_content_too_large_for_full_diff(content: &str) -> bool {
+    if content.len() > LARGE_FILE_BYTES {
+        return true;
+    }
+    let mut lines = 0usize;
+    for line in content.lines() {
+        lines += 1;
+        if lines > LARGE_FILE_LINES || line.len() > MAX_SINGLE_LINE_BYTES {
+            return true;
+        }
+    }
+    false
+}
+
+fn clip_str_chars(raw: &str, max_chars: usize) -> (String, bool) {
+    let trimmed = raw.strip_suffix('\r').unwrap_or(raw);
+    let mut iter = trimmed.char_indices();
+    if let Some((idx, _)) = iter.nth(max_chars) {
+        (trimmed[..idx].to_string(), true)
+    } else {
+        (trimmed.to_string(), false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fast_large_git_diff(
+    repo_path: &str,
+    left_ref: Option<&str>,
+    right_ref: Option<&str>,
+    file_path: &str,
+    old_path: Option<&str>,
+    left_label: &str,
+    right_label: &str,
+    left_size: usize,
+    right_size: usize,
+) -> Option<TwoWayDiffData> {
+    if image_mime_for_path(file_path).is_some() {
+        return None;
+    }
+    let is_lock = is_lock_or_generated_file(file_path);
+    let max_size = left_size.max(right_size);
+    if max_size <= LARGE_FILE_BYTES && !(is_lock && max_size > LOCK_FILE_FAST_BYTES) {
+        return None;
+    }
+
+    // Working Tree untracked large file (not in HEAD)
+    if right_ref.is_none() && left_size == 0 && right_size > 0 {
+        let full_path = Path::new(repo_path).join(file_path);
+        let sample = read_file_head_bytes(&full_path, 262_144)?;
+        if is_binary_bytes(&sample) {
+            return Some(compute_binary_diff(
+                file_path.to_string(),
+                left_label.to_string(),
+                right_label.to_string(),
+                false,
+                None,
+                None,
+            ));
+        }
+        let text = normalize_newlines(&String::from_utf8_lossy(&sample));
+        let mut lines = Vec::new();
+        let mut added = 0usize;
+        let max_preview_lines = 400usize;
+        let mut hit_limit = right_size > sample.len();
+        for (idx, raw) in text.lines().enumerate() {
+            added += 1;
+            if idx < max_preview_lines {
+                let (clipped, trunc) = clip_str_chars(raw, MAX_LARGE_LINE_CHARS);
+                lines.push(LargeDiffLine {
+                    kind: "added".to_string(),
+                    left_line: None,
+                    right_line: Some(idx + 1),
+                    text: clipped,
+                    truncated: trunc,
+                });
+            } else {
+                hit_limit = true;
+            }
+        }
+        let hunk = LargeDiffHunk {
+            header: format!("@@ -0,0 +1,{} @@ (New large file preview)", lines.len()),
+            left_start: 0,
+            right_start: 1,
+            lines,
+        };
+        return Some(TwoWayDiffData {
+            file_path: file_path.to_string(),
+            left_label: left_label.to_string(),
+            right_label: right_label.to_string(),
+            left_content: String::new(),
+            right_content: String::new(),
+            left_ranges: Vec::new(),
+            right_ranges: Vec::new(),
+            left_inline: Vec::new(),
+            right_inline: Vec::new(),
+            changes: Vec::new(),
+            is_binary: false,
+            is_image: false,
+            left_image_data_url: None,
+            right_image_data_url: None,
+            is_large_file: true,
+            is_lock_file: is_lock,
+            left_size,
+            right_size,
+            added_lines: added,
+            deleted_lines: 0,
+            total_hunks: 1,
+            hunks_truncated: hit_limit,
+            large_hunks: vec![hunk],
+        });
+    }
+
+    // Run native `git diff --histogram -U3 --no-color --no-ext-diff`
+    let mut args: Vec<&str> = vec![
+        "diff",
+        "--histogram",
+        "-U3",
+        "--no-color",
+        "--no-ext-diff",
+    ];
+    if let Some(l) = left_ref {
+        args.push(l);
+    }
+    if let Some(r) = right_ref {
+        args.push(r);
+    }
+    args.push("--");
+    if let Some(op) = old_path {
+        if op != file_path {
+            args.push(op);
+        }
+    }
+    args.push(file_path);
+
+    let unified = run_git_optional(repo_path, &args);
+    if unified.contains("Binary files ") && !unified.contains("@@ ") {
+        return Some(compute_binary_diff(
+            file_path.to_string(),
+            left_label.to_string(),
+            right_label.to_string(),
+            false,
+            None,
+            None,
+        ));
+    }
+
+    Some(parse_unified_diff_to_large_diff(
+        file_path.to_string(),
+        left_label.to_string(),
+        right_label.to_string(),
+        is_lock,
+        left_size,
+        right_size,
+        &unified,
+    ))
+}
+
 fn build_two_way_diff_from_bytes(
     file_path: String,
     left_label: String,
@@ -521,6 +724,9 @@ fn build_two_way_diff_from_bytes(
         );
     }
 
+    let left_size = left_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+    let right_size = right_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
+
     let left_bin = left_bytes.as_deref().map(is_binary_bytes).unwrap_or(false);
     let right_bin = right_bytes.as_deref().map(is_binary_bytes).unwrap_or(false);
     if left_bin || right_bin {
@@ -534,6 +740,23 @@ fn build_two_way_diff_from_bytes(
         .map(|b| normalize_newlines(&String::from_utf8_lossy(&b)))
         .unwrap_or_default();
 
+    let is_lock = is_lock_or_generated_file(&file_path);
+    if is_content_too_large_for_full_diff(&left_content)
+        || is_content_too_large_for_full_diff(&right_content)
+        || (is_lock && left_size.max(right_size) > LOCK_FILE_FAST_BYTES)
+    {
+        return compute_large_diff_from_strings(
+            file_path,
+            left_label,
+            right_label,
+            is_lock,
+            left_size,
+            right_size,
+            &left_content,
+            &right_content,
+        );
+    }
+
     compute_two_way_diff(file_path, left_label, right_label, left_content, right_content)
 }
 
@@ -545,6 +768,9 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
     let branch = run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".to_string());
+    let head_hash = run_git(&root, &["rev-parse", "--verify", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
 
     let is_merging = run_git(&root, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok();
     let is_rebasing = check_is_rebasing(&root);
@@ -565,6 +791,7 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
     Ok(RepoInfo {
         path: root,
         branch,
+        head_hash,
         is_merging,
         is_rebasing,
         changes_count,
@@ -575,6 +802,15 @@ pub fn inspect_repo(repo_path: &str) -> Result<RepoInfo, String> {
         conflicts,
         branches,
     })
+}
+
+pub fn get_repo_changes_counts(paths: &[String]) -> std::collections::HashMap<String, usize> {
+    let mut map = std::collections::HashMap::with_capacity(paths.len());
+    for p in paths {
+        let count = list_working_changes(p).map(|v| v.len()).unwrap_or(0);
+        map.insert(p.clone(), count);
+    }
+    map
 }
 
 fn check_is_rebasing(repo_path: &str) -> bool {
@@ -749,8 +985,27 @@ pub fn list_working_changes(repo_path: &str) -> Result<Vec<WorkingChangeEntry>, 
 }
 
 pub fn get_working_file_diff(repo_path: &str, file_path: &str) -> Result<TwoWayDiffData, String> {
-    let left_bytes = read_git_blob_bytes(repo_path, &format!("HEAD:{file_path}"));
     let full_path = Path::new(repo_path).join(file_path);
+    let left_size = read_git_blob_size(repo_path, &format!("HEAD:{file_path}")).unwrap_or(0);
+    let right_size = fs::metadata(&full_path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+
+    if let Some(fast) = try_fast_large_git_diff(
+        repo_path,
+        Some("HEAD"),
+        None,
+        file_path,
+        None,
+        "HEAD",
+        "Working Tree",
+        left_size,
+        right_size,
+    ) {
+        return Ok(fast);
+    }
+
+    let left_bytes = read_git_blob_bytes(repo_path, &format!("HEAD:{file_path}"));
     let right_bytes = fs::read(&full_path).ok();
 
     Ok(build_two_way_diff_from_bytes(
@@ -1126,9 +1381,11 @@ pub fn get_git_log(
     let limit_str = limit.clamp(1, 500).to_string();
     let format = "--format=%H%x1f%h%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr";
     let mut args = vec!["log", "--topo-order", "-n", &limit_str, format];
-    match branch {
-        Some(b) if !b.trim().is_empty() => args.push(b),
-        _ => args.push("--all"),
+    match branch.map(str::trim) {
+        Some("__head__") => args.push("HEAD"),
+        Some("__local__") => args.push("--branches"),
+        Some("__all__") | Some("") | None => args.push("--all"),
+        Some(b) => args.push(b),
     }
 
     let output = run_git(repo_path, &args)?;
@@ -1197,10 +1454,27 @@ pub fn get_commits_file_diff(
     old_path: Option<&str>,
 ) -> Result<TwoWayDiffData, String> {
     let left_path = old_path.unwrap_or(file_path);
-    let left_bytes = read_git_blob_bytes(repo_path, &format!("{base_hash}:{left_path}"));
-    let right_bytes = read_git_blob_bytes(repo_path, &format!("{target_hash}:{file_path}"));
     let s1 = &base_hash[..base_hash.len().min(7)];
     let s2 = &target_hash[..target_hash.len().min(7)];
+    let left_size = read_git_blob_size(repo_path, &format!("{base_hash}:{left_path}")).unwrap_or(0);
+    let right_size = read_git_blob_size(repo_path, &format!("{target_hash}:{file_path}")).unwrap_or(0);
+
+    if let Some(fast) = try_fast_large_git_diff(
+        repo_path,
+        Some(base_hash),
+        Some(target_hash),
+        file_path,
+        old_path,
+        s1,
+        s2,
+        left_size,
+        right_size,
+    ) {
+        return Ok(fast);
+    }
+
+    let left_bytes = read_git_blob_bytes(repo_path, &format!("{base_hash}:{left_path}"));
+    let right_bytes = read_git_blob_bytes(repo_path, &format!("{target_hash}:{file_path}"));
 
     Ok(build_two_way_diff_from_bytes(
         file_path.to_string(),
@@ -1221,14 +1495,6 @@ pub fn get_commit_file_diff(
     let parent_ref = format!("{commit_hash}~1");
     let has_parent = run_git(repo_path, &["rev-parse", "--verify", "--quiet", &parent_ref]).is_ok();
 
-    let left_bytes = if has_parent {
-        read_git_blob_bytes(repo_path, &format!("{parent_ref}:{left_path}"))
-    } else {
-        None
-    };
-
-    let right_bytes = read_git_blob_bytes(repo_path, &format!("{commit_hash}:{file_path}"));
-
     let short = &commit_hash[..commit_hash.len().min(7)];
     let left_label = if has_parent {
         format!("{short}~1 (Parent)")
@@ -1236,6 +1502,37 @@ pub fn get_commit_file_diff(
         "Empty (Root)".to_string()
     };
     let right_label = format!("{short} (Commit)");
+
+    let left_size = if has_parent {
+        read_git_blob_size(repo_path, &format!("{parent_ref}:{left_path}")).unwrap_or(0)
+    } else {
+        0
+    };
+    let right_size = read_git_blob_size(repo_path, &format!("{commit_hash}:{file_path}")).unwrap_or(0);
+
+    if has_parent {
+        if let Some(fast) = try_fast_large_git_diff(
+            repo_path,
+            Some(&parent_ref),
+            Some(commit_hash),
+            file_path,
+            old_path,
+            &left_label,
+            &right_label,
+            left_size,
+            right_size,
+        ) {
+            return Ok(fast);
+        }
+    }
+
+    let left_bytes = if has_parent {
+        read_git_blob_bytes(repo_path, &format!("{parent_ref}:{left_path}"))
+    } else {
+        None
+    };
+
+    let right_bytes = read_git_blob_bytes(repo_path, &format!("{commit_hash}:{file_path}"));
 
     Ok(build_two_way_diff_from_bytes(
         file_path.to_string(),
@@ -1286,12 +1583,30 @@ pub fn get_branch_file_diff(
         .unwrap_or_else(|_| "HEAD".to_string());
 
     let left_path = old_path.unwrap_or(file_path);
+    let left_label = format!("{current_branch} (Current)");
+    let left_size = read_git_blob_size(repo_path, &format!("HEAD:{left_path}")).unwrap_or(0);
+    let right_size = read_git_blob_size(repo_path, &format!("{target_branch}:{file_path}")).unwrap_or(0);
+
+    if let Some(fast) = try_fast_large_git_diff(
+        repo_path,
+        Some("HEAD"),
+        Some(target_branch),
+        file_path,
+        old_path,
+        &left_label,
+        target_branch,
+        left_size,
+        right_size,
+    ) {
+        return Ok(fast);
+    }
+
     let left_bytes = read_git_blob_bytes(repo_path, &format!("HEAD:{left_path}"));
     let right_bytes = read_git_blob_bytes(repo_path, &format!("{target_branch}:{file_path}"));
 
     Ok(build_two_way_diff_from_bytes(
         file_path.to_string(),
-        format!("{current_branch} (Current)"),
+        left_label,
         target_branch.to_string(),
         left_bytes,
         right_bytes,

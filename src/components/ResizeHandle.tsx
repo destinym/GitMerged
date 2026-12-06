@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { storeGet, storeSet } from "../store";
 
 export function usePersistedSize(
   storageKey: string,
@@ -8,7 +9,7 @@ export function usePersistedSize(
 ): [number, (next: number | ((prev: number) => number)) => void] {
   const [size, setSizeState] = useState<number>(() => {
     try {
-      const raw = localStorage.getItem(storageKey);
+      const raw = storeGet(storageKey);
       if (raw !== null) {
         const parsed = Number(raw);
         if (Number.isFinite(parsed)) {
@@ -27,7 +28,7 @@ export function usePersistedSize(
         const raw = typeof next === "function" ? next(prev) : next;
         const clamped = Math.min(max, Math.max(min, Math.round(raw)));
         try {
-          localStorage.setItem(storageKey, String(clamped));
+          storeSet(storageKey, String(clamped));
         } catch {
           // ignore storage errors
         }

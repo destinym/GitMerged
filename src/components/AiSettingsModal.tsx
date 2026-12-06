@@ -4,15 +4,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Check, FileText, FolderOpen, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Square, Terminal, Trash2, X, Zap } from "lucide-react";
 import type { AiCommitConfig, AiProfile, AiProvider, CommitTemplate, SkillEntry } from "../types";
 import { useI18n } from "../i18n";
+import { storeGet, storeGetSection, storeRemove, storeSet, storeSetSection } from "../store";
 
-const AI_CONFIG_KEY = "gitmerged.aiCommitConfig";
-const TEMPLATES_KEY = "gitmerged.commitTemplates";
-const ACTIVE_TEMPLATE_KEY = "gitmerged.activeTemplateId";
-const PR_TEMPLATE_KEY = "gitmerged.prTemplate";
-const ENABLED_SKILLS_KEY = "gitmerged.enabledSkillPaths";
 const DEFAULT_SKILL_KEY = "gitmerged.defaultSkillPath";
-const EXTRA_SKILL_DIRS_KEY = "gitmerged.extraSkillDirs";
-const SKILL_PROMPT_TEMPLATE_KEY = "gitmerged.skillPromptTemplate";
 
 export const DEFAULT_SKILL_PROMPT_TEMPLATE = `You must follow the Agent Skill instructions below to complete the user's request.
 Skill Name: {skill_name}
@@ -28,64 +22,36 @@ Skill Directory: {skill_dir} (resolve any relative script/reference paths in the
 {instruction}`;
 
 export function loadSkillPromptTemplate(): string {
-  try {
-    const saved = localStorage.getItem(SKILL_PROMPT_TEMPLATE_KEY);
-    if (saved !== null && saved.trim().length > 0) return saved;
-  } catch {
-    // ignore
-  }
+  const saved = storeGetSection("skillPromptTemplate");
+  if (typeof saved === "string" && saved.trim().length > 0) return saved;
   return DEFAULT_SKILL_PROMPT_TEMPLATE;
 }
 
 export function saveSkillPromptTemplate(value: string) {
-  try {
-    if (value.trim().length === 0 || value === DEFAULT_SKILL_PROMPT_TEMPLATE) {
-      localStorage.removeItem(SKILL_PROMPT_TEMPLATE_KEY);
-    } else {
-      localStorage.setItem(SKILL_PROMPT_TEMPLATE_KEY, value);
-    }
-    schedulePersistAiSettingsToDisk();
-  } catch {
-    // ignore
+  if (value.trim().length === 0 || value === DEFAULT_SKILL_PROMPT_TEMPLATE) {
+    storeSetSection("skillPromptTemplate", undefined);
+  } else {
+    storeSetSection("skillPromptTemplate", value);
   }
 }
 
 export function loadPrTemplate(): string {
-  try {
-    return localStorage.getItem(PR_TEMPLATE_KEY) ?? "";
-  } catch {
-    return "";
-  }
+  return storeGetSection("prTemplate") ?? "";
 }
 
 export function savePrTemplate(value: string) {
-  try {
-    localStorage.setItem(PR_TEMPLATE_KEY, value);
-    schedulePersistAiSettingsToDisk();
-  } catch {
-    // ignore
-  }
+  storeSetSection("prTemplate", value);
 }
 
 export function loadDefaultSkillPath(): string | null {
-  try {
-    return localStorage.getItem(DEFAULT_SKILL_KEY) || null;
-  } catch {
-    return null;
-  }
+  return storeGet(DEFAULT_SKILL_KEY) || null;
 }
 
 export function saveDefaultSkillPath(path: string | null) {
-  try {
-    if (path) localStorage.setItem(DEFAULT_SKILL_KEY, path);
-    else localStorage.removeItem(DEFAULT_SKILL_KEY);
-    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
-  } catch {
-    // ignore
-  }
+  if (path) storeSet(DEFAULT_SKILL_KEY, path);
+  else storeRemove(DEFAULT_SKILL_KEY);
+  window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
 }
-
-const ENABLED_SKILLS_BY_SCOPE_KEY = "gitmerged.ai.enabledSkillsByScope.v1";
 
 export function getAiSkillScopeKey(cfg: AiCommitConfig): string {
   if (cfg.provider === "cli") {
@@ -102,79 +68,42 @@ export function getAiSkillScopeKey(cfg: AiCommitConfig): string {
   return `${cfg.provider}:${model}`;
 }
 
-function readEnabledSkillsScopeMap(): Record<string, string[]> {
-  try {
-    const raw = localStorage.getItem(ENABLED_SKILLS_BY_SCOPE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, string[]>;
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return {};
-}
-
 export function loadEnabledSkillPaths(cfg?: AiCommitConfig): string[] {
-  try {
-    const profiles = loadAiProfiles();
-    const activeId = loadActiveAiProfileId();
-    const active = profiles.find((p) => p.id === activeId) ?? profiles[0];
-    if (!cfg || getAiSkillScopeKey(active.config) === getAiSkillScopeKey(cfg)) {
-      return active.enabledSkills;
-    }
-    const targetScope = getAiSkillScopeKey(cfg);
-    const matched = profiles.find((p) => getAiSkillScopeKey(p.config) === targetScope);
-    if (matched) return matched.enabledSkills;
-    return loadLegacyEnabledSkillsRaw(cfg);
-  } catch {
-    // ignore
+  const profiles = loadAiProfiles();
+  const activeId = loadActiveAiProfileId();
+  const active = profiles.find((p) => p.id === activeId) ?? profiles[0];
+  if (!cfg || getAiSkillScopeKey(active.config) === getAiSkillScopeKey(cfg)) {
+    return active.enabledSkills;
   }
+  const targetScope = getAiSkillScopeKey(cfg);
+  const matched = profiles.find((p) => getAiSkillScopeKey(p.config) === targetScope);
+  if (matched) return matched.enabledSkills;
   return [];
 }
 
 export function saveEnabledSkillPaths(paths: string[], cfg?: AiCommitConfig) {
-  try {
-    const unique = Array.from(new Set(paths.filter(Boolean)));
-    const profiles = loadAiProfiles();
-    const activeId = loadActiveAiProfileId();
-    const targetScope = cfg ? getAiSkillScopeKey(cfg) : null;
-    const updated = profiles.map((p) => {
-      if (!cfg && p.id === activeId) return { ...p, enabledSkills: unique };
-      if (targetScope && getAiSkillScopeKey(p.config) === targetScope) {
-        return { ...p, enabledSkills: unique };
-      }
-      return p;
-    });
-    saveAiProfilesAndActive(updated, activeId);
-  } catch {
-    // ignore
-  }
+  const unique = Array.from(new Set(paths.filter(Boolean)));
+  const profiles = loadAiProfiles();
+  const activeId = loadActiveAiProfileId();
+  const targetScope = cfg ? getAiSkillScopeKey(cfg) : null;
+  const updated = profiles.map((p) => {
+    if (!cfg && p.id === activeId) return { ...p, enabledSkills: unique };
+    if (targetScope && getAiSkillScopeKey(p.config) === targetScope) {
+      return { ...p, enabledSkills: unique };
+    }
+    return p;
+  });
+  saveAiProfilesAndActive(updated, activeId);
 }
 
 export function loadExtraSkillDirs(): string[] {
-  try {
-    const raw = localStorage.getItem(EXTRA_SKILL_DIRS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === "string");
-    }
-  } catch {
-    // ignore
-  }
-  return [];
+  const saved = storeGetSection("extraSkillDirs");
+  return Array.isArray(saved) ? saved : [];
 }
 
 export function saveExtraSkillDirs(dirs: string[]) {
-  try {
-    localStorage.setItem(EXTRA_SKILL_DIRS_KEY, JSON.stringify(dirs));
-    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
-    schedulePersistAiSettingsToDisk();
-  } catch {
-    // ignore
-  }
+  storeSetSection("extraSkillDirs", dirs);
+  window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
 }
 
 export const DEFAULT_AI_CONFIG: AiCommitConfig = {
@@ -206,88 +135,40 @@ export const DEFAULT_COMMIT_TEMPLATES: CommitTemplate[] = [
   },
 ];
 
-const AI_PROFILES_KEY = "gitmerged.ai.profiles.v1";
-const ACTIVE_AI_PROFILE_ID_KEY = "gitmerged.ai.activeProfileId.v1";
-
-function loadLegacyAiConfigRaw(): AiCommitConfig {
-  try {
-    const raw = localStorage.getItem(AI_CONFIG_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return { ...DEFAULT_AI_CONFIG, ...parsed };
-    }
-  } catch {
-    // ignore
-  }
-  return { ...DEFAULT_AI_CONFIG };
-}
-
-function loadLegacyEnabledSkillsRaw(cfg: AiCommitConfig): string[] {
-  try {
-    const scopeKey = getAiSkillScopeKey(cfg);
-    const map = readEnabledSkillsScopeMap();
-    if (Object.prototype.hasOwnProperty.call(map, scopeKey)) {
-      const list = map[scopeKey];
-      return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string") : [];
-    }
-    const raw = localStorage.getItem(ENABLED_SKILLS_KEY);
-    if (raw !== null) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === "string");
-    }
-    const legacy = localStorage.getItem(DEFAULT_SKILL_KEY);
-    if (legacy) return [legacy];
-  } catch {
-    // ignore
-  }
-  return [];
-}
-
 export function loadAiProfiles(): AiProfile[] {
-  try {
-    const raw = localStorage.getItem(AI_PROFILES_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.map((p, idx) => {
-          const cfg: AiCommitConfig = { ...DEFAULT_AI_CONFIG, ...(p?.config ?? {}) };
-          const summary = getAiConfigSummary(cfg);
-          const name =
-            typeof p?.name === "string" && p.name.trim() ? p.name.trim() : summary.label;
-          const enabledSkills = Array.isArray(p?.enabledSkills)
-            ? p.enabledSkills.filter((x: unknown): x is string => typeof x === "string")
-            : [];
-          return {
-            id: typeof p?.id === "string" && p.id ? p.id : `profile-${idx}`,
-            name,
-            config: cfg,
-            enabledSkills,
-          };
-        });
-      }
-    }
-  } catch {
-    // ignore
+  const saved = storeGetSection("profiles");
+  if (Array.isArray(saved) && saved.length > 0) {
+    return saved.map((p, idx) => {
+      const cfg: AiCommitConfig = { ...DEFAULT_AI_CONFIG, ...(p?.config ?? {}) };
+      const summary = getAiConfigSummary(cfg);
+      const name = typeof p?.name === "string" && p.name.trim() ? p.name.trim() : summary.label;
+      const enabledSkills = Array.isArray(p?.enabledSkills)
+        ? p.enabledSkills.filter((x: unknown): x is string => typeof x === "string")
+        : [];
+      return {
+        id: typeof p?.id === "string" && p.id ? p.id : `profile-${idx}`,
+        name,
+        config: cfg,
+        enabledSkills,
+      };
+    });
   }
-  const legacyCfg = loadLegacyAiConfigRaw();
-  const initial: AiProfile = {
-    id: "profile-default",
-    name: getAiConfigSummary(legacyCfg).label,
-    config: legacyCfg,
-    enabledSkills: loadLegacyEnabledSkillsRaw(legacyCfg),
-  };
-  return [initial];
+  const initialCfg = { ...DEFAULT_AI_CONFIG };
+  return [
+    {
+      id: "profile-default",
+      name: getAiConfigSummary(initialCfg).label,
+      config: initialCfg,
+      enabledSkills: [],
+    },
+  ];
 }
 
 export function loadActiveAiProfileId(): string {
   const profiles = loadAiProfiles();
-  try {
-    const saved = localStorage.getItem(ACTIVE_AI_PROFILE_ID_KEY);
-    if (saved && profiles.some((p) => p.id === saved)) {
-      return saved;
-    }
-  } catch {
-    // ignore
+  const saved = storeGetSection("activeProfileId");
+  if (saved && profiles.some((p) => p.id === saved)) {
+    return saved;
   }
   return profiles[0].id;
 }
@@ -299,105 +180,11 @@ export function loadActiveAiProfile(): AiProfile {
 }
 
 export function saveAiProfilesAndActive(profiles: AiProfile[], activeId: string) {
-  try {
-    const safeProfiles = profiles.length > 0 ? profiles : loadAiProfiles();
-    const active = safeProfiles.find((p) => p.id === activeId) ?? safeProfiles[0];
-    localStorage.setItem(AI_PROFILES_KEY, JSON.stringify(safeProfiles));
-    localStorage.setItem(ACTIVE_AI_PROFILE_ID_KEY, active.id);
-    localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(active.config));
-    window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
-    schedulePersistAiSettingsToDisk();
-  } catch {
-    // ignore
-  }
-}
-
-interface SharedAiSettingsFile {
-  version: number;
-  profiles?: AiProfile[];
-  activeProfileId?: string;
-  commitTemplates?: CommitTemplate[];
-  activeTemplateId?: string | null;
-  prTemplate?: string;
-  skillPromptTemplate?: string;
-  extraSkillDirs?: string[];
-}
-
-let persistTimer: number | null = null;
-
-function buildSharedSettingsSnapshot(): SharedAiSettingsFile {
-  return {
-    version: 1,
-    profiles: loadAiProfiles(),
-    activeProfileId: loadActiveAiProfileId(),
-    commitTemplates: loadCommitTemplates(),
-    activeTemplateId: loadActiveTemplateId(),
-    prTemplate: loadPrTemplate(),
-    skillPromptTemplate: loadSkillPromptTemplate(),
-    extraSkillDirs: loadExtraSkillDirs(),
-  };
-}
-
-function schedulePersistAiSettingsToDisk() {
-  if (persistTimer !== null) {
-    window.clearTimeout(persistTimer);
-  }
-  persistTimer = window.setTimeout(() => {
-    persistTimer = null;
-    try {
-      const content = JSON.stringify(buildSharedSettingsSnapshot(), null, 2) + "\n";
-      void invoke<string>("save_ai_settings_file_cmd", { content }).catch(() => {
-        // ignore disk write errors in non-Tauri preview
-      });
-    } catch {
-      // ignore
-    }
-  }, 150);
-}
-
-export async function hydrateAiSettingsFromDisk(): Promise<void> {
-  try {
-    const raw = await invoke<string | null>("load_ai_settings_file_cmd");
-    if (raw && raw.trim()) {
-      const data = JSON.parse(raw) as SharedAiSettingsFile;
-      if (Array.isArray(data.profiles) && data.profiles.length > 0) {
-        const activeId =
-          data.activeProfileId && data.profiles.some((p) => p.id === data.activeProfileId)
-            ? data.activeProfileId
-            : data.profiles[0].id;
-        const active = data.profiles.find((p) => p.id === activeId) ?? data.profiles[0];
-        localStorage.setItem(AI_PROFILES_KEY, JSON.stringify(data.profiles));
-        localStorage.setItem(ACTIVE_AI_PROFILE_ID_KEY, activeId);
-        localStorage.setItem(AI_CONFIG_KEY, JSON.stringify({ ...DEFAULT_AI_CONFIG, ...active.config }));
-      }
-      if (Array.isArray(data.commitTemplates) && data.commitTemplates.length > 0) {
-        localStorage.setItem(TEMPLATES_KEY, JSON.stringify(data.commitTemplates));
-      }
-      if (data.activeTemplateId !== undefined) {
-        if (data.activeTemplateId) {
-          localStorage.setItem(ACTIVE_TEMPLATE_KEY, data.activeTemplateId);
-        } else {
-          localStorage.removeItem(ACTIVE_TEMPLATE_KEY);
-        }
-      }
-      if (typeof data.prTemplate === "string") {
-        localStorage.setItem(PR_TEMPLATE_KEY, data.prTemplate);
-      }
-      if (typeof data.skillPromptTemplate === "string") {
-        localStorage.setItem(SKILL_PROMPT_TEMPLATE_KEY, data.skillPromptTemplate);
-      }
-      if (Array.isArray(data.extraSkillDirs)) {
-        localStorage.setItem(EXTRA_SKILL_DIRS_KEY, JSON.stringify(data.extraSkillDirs));
-      }
-      window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
-    } else {
-      // First run: seed shared ~/.config/gitmerged/settings.json from current localStorage
-      const content = JSON.stringify(buildSharedSettingsSnapshot(), null, 2) + "\n";
-      await invoke<string>("save_ai_settings_file_cmd", { content });
-    }
-  } catch {
-    // ignore if running outside Tauri or file is unreadable
-  }
+  const safeProfiles = profiles.length > 0 ? profiles : loadAiProfiles();
+  const active = safeProfiles.find((p) => p.id === activeId) ?? safeProfiles[0];
+  storeSetSection("profiles", safeProfiles);
+  storeSetSection("activeProfileId", active.id);
+  window.dispatchEvent(new Event(AI_CONFIG_CHANGED_EVENT));
 }
 
 export function setActiveAiProfile(profileId: string): AiProfile | null {
@@ -479,45 +266,23 @@ export function isAiConfigured(cfg: AiCommitConfig): boolean {
 }
 
 export function loadCommitTemplates(): CommitTemplate[] {
-  try {
-    const raw = localStorage.getItem(TEMPLATES_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
-      }
-    }
-  } catch {
-    // ignore
+  const saved = storeGetSection("commitTemplates");
+  if (Array.isArray(saved) && saved.length > 0) {
+    return saved;
   }
   return DEFAULT_COMMIT_TEMPLATES;
 }
 
 export function saveCommitTemplates(list: CommitTemplate[]) {
-  try {
-    localStorage.setItem(TEMPLATES_KEY, JSON.stringify(list));
-    schedulePersistAiSettingsToDisk();
-  } catch {
-    // ignore
-  }
+  storeSetSection("commitTemplates", list);
 }
 
 export function loadActiveTemplateId(): string | null {
-  try {
-    return localStorage.getItem(ACTIVE_TEMPLATE_KEY) || null;
-  } catch {
-    return null;
-  }
+  return storeGetSection("activeTemplateId") ?? null;
 }
 
 export function saveActiveTemplateId(id: string | null) {
-  try {
-    if (id) localStorage.setItem(ACTIVE_TEMPLATE_KEY, id);
-    else localStorage.removeItem(ACTIVE_TEMPLATE_KEY);
-    schedulePersistAiSettingsToDisk();
-  } catch {
-    // ignore
-  }
+  storeSetSection("activeTemplateId", id);
 }
 
 interface AiSettingsModalProps {

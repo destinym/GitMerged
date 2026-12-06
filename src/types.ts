@@ -43,6 +43,21 @@ export interface DiffChange {
   kind: "added" | "deleted" | "modified";
 }
 
+export interface LargeDiffLine {
+  kind: "context" | "added" | "deleted";
+  leftLine?: number | null;
+  rightLine?: number | null;
+  text: string;
+  truncated?: boolean;
+}
+
+export interface LargeDiffHunk {
+  header: string;
+  leftStart: number;
+  rightStart: number;
+  lines: LargeDiffLine[];
+}
+
 export interface TwoWayDiffData {
   filePath: string;
   leftLabel: string;
@@ -58,6 +73,15 @@ export interface TwoWayDiffData {
   isImage?: boolean;
   leftImageDataUrl?: string | null;
   rightImageDataUrl?: string | null;
+  isLargeFile?: boolean;
+  isLockFile?: boolean;
+  leftSize?: number;
+  rightSize?: number;
+  addedLines?: number;
+  deletedLines?: number;
+  totalHunks?: number;
+  hunksTruncated?: boolean;
+  largeHunks?: LargeDiffHunk[];
 }
 
 export interface BlameLine {
@@ -157,6 +181,7 @@ export interface BranchEntry {
 export interface RepoInfo {
   path: string;
   branch: string;
+  headHash?: string;
   isMerging: boolean;
   isRebasing: boolean;
   changesCount: number;

@@ -16,7 +16,7 @@ use git::{
     discard_file_changes, discover_skills, detect_local_ai_clis, fetch_repo,
     generate_ai_commit_message, get_branch_file_diff, get_commit_file_diff, get_commit_files,
     get_commits_file_diff, get_file_blame, get_file_history, get_git_log, get_last_commit_message,
-    get_working_file_diff, inspect_repo, list_reflog, list_stashes, list_tags,
+    get_repo_changes_counts, get_working_file_diff, inspect_repo, list_reflog, list_stashes, list_tags,
     list_working_changes, list_worktrees, merge_branch, pull_branch, push_current_branch, push_tag,
     read_three_stages, rebase_branch, rename_branch, reset_to_commit, revert_commit,
     revert_working_hunk, run_interactive_rebase, run_skill, run_skill_in_terminal, save_and_stage,
@@ -32,6 +32,15 @@ use git::{
 struct LogsPayload {
     path: String,
     lines: Vec<String>,
+}
+
+#[tauri::command]
+async fn repo_changes_counts_cmd(
+    paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, usize>, String> {
+    tauri::async_runtime::spawn_blocking(move || get_repo_changes_counts(&paths))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))
 }
 
 #[tauri::command]
@@ -712,13 +721,20 @@ fn save_ai_settings_file_cmd(content: String) -> Result<String, String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
     }
-    std::fs::write(&path, content.as_bytes())
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, content.as_bytes())
+        .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
+    std::fs::rename(&tmp_path, &path).or_else(|_| {
+        // Fallback on Windows if rename over existing fails
+        let _ = std::fs::remove_file(&path);
+        std::fs::rename(&tmp_path, &path)
+    })
+    .map_err(|e| format!("Failed to replace {}: {e}", path.display()))?;
     Ok(path.to_string_lossy().to_string())
 }
 
@@ -937,6 +953,7 @@ pub fn run() {
             clear_logs_cmd,
             open_repo,
             refresh_repo,
+            repo_changes_counts_cmd,
             fetch_repo_cmd,
             pull_branch_cmd,
             push_branch_cmd,

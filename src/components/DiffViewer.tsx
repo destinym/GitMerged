@@ -26,6 +26,7 @@ import {
   type ScrollMetrics,
 } from "./CodePane";
 import { useI18n } from "../i18n";
+import { storeGet, storeSet } from "../store";
 
 interface DiffViewerProps {
   diff: TwoWayDiffData | null;
@@ -62,7 +63,7 @@ const MIN_FOLD_LINES = 8;
 
 function loadBool(key: string, fallback: boolean): boolean {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = storeGet(key);
     if (raw === "1") return true;
     if (raw === "0") return false;
   } catch {
@@ -73,7 +74,7 @@ function loadBool(key: string, fallback: boolean): boolean {
 
 function loadFontSize(): number {
   try {
-    const raw = Number(localStorage.getItem(FONT_SIZE_KEY));
+    const raw = Number(storeGet(FONT_SIZE_KEY));
     if (Number.isFinite(raw) && raw >= 10 && raw <= 22) return raw;
   } catch {
     // ignore
@@ -395,6 +396,12 @@ function buildUnifiedRows(
   return rows;
 }
 
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export function DiffViewer({
   diff,
   loading = false,
@@ -418,7 +425,7 @@ export function DiffViewer({
   // View preferences
   const [diffMode, setDiffMode] = useState<"split" | "unified">(() => {
     try {
-      return localStorage.getItem(DIFF_MODE_KEY) === "unified" ? "unified" : "split";
+      return storeGet(DIFF_MODE_KEY) === "unified" ? "unified" : "split";
     } catch {
       return "split";
     }
@@ -437,6 +444,10 @@ export function DiffViewer({
   const [blameLoading, setBlameLoading] = useState(false);
   const [blameMap, setBlameMap] = useState<Map<number, BlameLine> | null>(null);
 
+  // Large-file fast mode state
+  const [largeExpanded, setLargeExpanded] = useState(true);
+  const [visibleLargeHunks, setVisibleLargeHunks] = useState(40);
+
   // Cmd/Ctrl+F search state
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -448,33 +459,40 @@ export function DiffViewer({
   const minimapRef = useRef<HTMLDivElement | null>(null);
   const unifiedRef = useRef<HTMLDivElement | null>(null);
 
+  const isLarge = Boolean(diff?.isLargeFile);
+  const largeHunks = useMemo(
+    () => (isLarge ? (diff?.largeHunks ?? []) : []),
+    [isLarge, diff?.largeHunks]
+  );
+
   const leftLines = useMemo(
-    () => (diff?.leftContent ? diff.leftContent.split("\n") : []),
-    [diff?.leftContent]
+    () => (!isLarge && diff?.leftContent ? diff.leftContent.split("\n") : []),
+    [isLarge, diff?.leftContent]
   );
   const rightLines = useMemo(
-    () => (diff?.rightContent ? diff.rightContent.split("\n") : []),
-    [diff?.rightContent]
+    () => (!isLarge && diff?.rightContent ? diff.rightContent.split("\n") : []),
+    [isLarge, diff?.rightContent]
   );
 
   const changes = useMemo<DiffChange[]>(() => {
+    if (isLarge) return [];
     const raw = diff?.changes ?? [];
     if (!ignoreWhitespace) return raw;
     return raw.filter((c) => !isWhitespaceOnlyChange(leftLines, rightLines, c));
-  }, [diff?.changes, ignoreWhitespace, leftLines, rightLines]);
+  }, [isLarge, diff?.changes, ignoreWhitespace, leftLines, rightLines]);
 
-  const totalChanges = changes.length;
+  const totalChanges = isLarge ? largeHunks.length : changes.length;
 
   const aligned = useMemo(
     () =>
-      diff
+      diff && !isLarge
         ? computeAlignedLayout(diff.leftContent, diff.rightContent, changes)
         : computeAlignedLayout("", "", []),
-    [diff, changes]
+    [diff, isLarge, changes]
   );
 
   const { leftFolds, rightFolds } = useMemo(() => {
-    if (!diff || !foldUnchanged || wordWrap) {
+    if (!diff || isLarge || !foldUnchanged || wordWrap) {
       return { leftFolds: [] as FoldRange[], rightFolds: [] as FoldRange[] };
     }
     return computeFoldPairs(
@@ -484,14 +502,14 @@ export function DiffViewer({
       expandedFolds,
       (count) => t("diff.unfoldLines", { count })
     );
-  }, [diff, foldUnchanged, wordWrap, leftLines.length, rightLines.length, changes, expandedFolds, t]);
+  }, [diff, isLarge, foldUnchanged, wordWrap, leftLines.length, rightLines.length, changes, expandedFolds, t]);
 
   const unifiedRows = useMemo(
     () =>
-      diffMode === "unified" && diff && !diff.isBinary
+      diffMode === "unified" && diff && !diff.isBinary && !isLarge
         ? buildUnifiedRows(leftLines, rightLines, changes, foldUnchanged, expandedFolds)
         : [],
-    [diffMode, diff, leftLines, rightLines, changes, foldUnchanged, expandedFolds]
+    [diffMode, diff, isLarge, leftLines, rightLines, changes, foldUnchanged, expandedFolds]
   );
 
   useEffect(() => {
@@ -503,11 +521,13 @@ export function DiffViewer({
     setSearchIndex(0);
     setExpandedFolds(new Set());
     setBlameMap(null);
-  }, [diff?.filePath, diff?.leftLabel, diff?.rightLabel]);
+    setLargeExpanded(!diff?.isLockFile);
+    setVisibleLargeHunks(40);
+  }, [diff?.filePath, diff?.leftLabel, diff?.rightLabel, diff?.isLockFile]);
 
   // Load blame when toggled on
   useEffect(() => {
-    if (!blameOpen || !repoPath || !diff?.filePath || diff.isBinary) {
+    if (!blameOpen || !repoPath || !diff?.filePath || diff.isBinary || isLarge) {
       if (!blameOpen) setBlameMap(null);
       return;
     }
@@ -539,7 +559,7 @@ export function DiffViewer({
     setDiffMode((prev) => {
       const next = prev === "split" ? "unified" : "split";
       try {
-        localStorage.setItem(DIFF_MODE_KEY, next);
+        storeSet(DIFF_MODE_KEY, next);
       } catch {
         // ignore
       }
@@ -552,7 +572,7 @@ export function DiffViewer({
     setFoldUnchanged((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem(FOLD_UNCHANGED_KEY, next ? "1" : "0");
+        storeSet(FOLD_UNCHANGED_KEY, next ? "1" : "0");
       } catch {
         // ignore
       }
@@ -564,7 +584,7 @@ export function DiffViewer({
     setWordWrap((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem(WORD_WRAP_KEY, next ? "1" : "0");
+        storeSet(WORD_WRAP_KEY, next ? "1" : "0");
       } catch {
         // ignore
       }
@@ -576,7 +596,7 @@ export function DiffViewer({
     setFontSize((prev) => {
       const next = delta === "reset" ? 13 : Math.min(22, Math.max(10, prev + delta));
       try {
-        localStorage.setItem(FONT_SIZE_KEY, String(next));
+        storeSet(FONT_SIZE_KEY, String(next));
       } catch {
         // ignore
       }
@@ -680,10 +700,23 @@ export function DiffViewer({
     (index: number) => {
       if (totalChanges === 0) return;
       const wrapped = ((index % totalChanges) + totalChanges) % totalChanges;
+      setActiveIndex(wrapped);
+
+      if (isLarge) {
+        if (!largeExpanded) setLargeExpanded(true);
+        if (wrapped >= visibleLargeHunks) {
+          setVisibleLargeHunks(Math.min(largeHunks.length, wrapped + 20));
+        }
+        window.requestAnimationFrame(() => {
+          const el = unifiedRef.current?.querySelector(`[data-hunk-idx="${wrapped}"]`);
+          el?.scrollIntoView({ block: "center", behavior: "smooth" });
+        });
+        return;
+      }
+
       const change = changes[wrapped];
       if (!change) return;
       const token = ++jumpTokenRef.current;
-      setActiveIndex(wrapped);
 
       if (diffMode === "unified") {
         const el = unifiedRef.current?.querySelector(`[data-hunk-idx="${wrapped}"]`);
@@ -700,7 +733,7 @@ export function DiffViewer({
         setRightJump({ line: change.rightStart, token });
       }
     },
-    [changes, totalChanges, diffMode]
+    [changes, totalChanges, diffMode, isLarge, largeExpanded, visibleLargeHunks, largeHunks.length]
   );
 
   const stepChange = useCallback(
@@ -914,18 +947,24 @@ export function DiffViewer({
                 </button>
               )}
 
-              {onRevertHunk && totalChanges > 0 && (
+              <div className="diff-nav-btns">
                 <button
-                  className="icon-btn diff-nav-btn danger has-tooltip tooltip-right"
-                  disabled={revertingHunk}
-                  onClick={() =>
-                    handleRevertHunkClick(activeIndex >= 0 ? activeIndex : 0)
-                  }
-                  data-tooltip={t("diff.revertHunk")}
+                  className="icon-btn diff-nav-btn has-tooltip tooltip-right"
+                  disabled={totalChanges === 0}
+                  onClick={() => stepChange(-1)}
+                  data-tooltip={t("diff.prevChange")}
                 >
-                  <RotateCcw size={13} />
+                  <ChevronUp size={14} />
                 </button>
-              )}
+                <button
+                  className="icon-btn diff-nav-btn has-tooltip tooltip-right"
+                  disabled={totalChanges === 0}
+                  onClick={() => stepChange(1)}
+                  data-tooltip={t("diff.nextChange")}
+                >
+                  <ChevronDown size={14} />
+                </button>
+              </div>
 
               <div className="diff-nav-btns">
                 <button
@@ -999,22 +1038,6 @@ export function DiffViewer({
                   data-tooltip={t("diff.searchTooltip")}
                 >
                   <Search size={13} />
-                </button>
-                <button
-                  className="icon-btn diff-nav-btn has-tooltip tooltip-right"
-                  disabled={totalChanges === 0}
-                  onClick={() => stepChange(-1)}
-                  data-tooltip={t("diff.prevChange")}
-                >
-                  <ChevronUp size={14} />
-                </button>
-                <button
-                  className="icon-btn diff-nav-btn has-tooltip tooltip-right"
-                  disabled={totalChanges === 0}
-                  onClick={() => stepChange(1)}
-                  data-tooltip={t("diff.nextChange")}
-                >
-                  <ChevronDown size={14} />
                 </button>
               </div>
             </>
@@ -1120,6 +1143,106 @@ export function DiffViewer({
         </div>
       ) : diff.isBinary ? (
         <div className="diff-placeholder">{t("diff.binaryNotice")}</div>
+      ) : isLarge ? (
+        <div className="large-diff-wrap">
+          <div className="large-diff-banner">
+            <span className={`large-diff-pill ${diff.isLockFile ? "is-lock" : ""}`}>
+              {diff.isLockFile ? t("diff.lockBadge") : t("diff.largeBadge")}
+            </span>
+            <span className="large-diff-meta">
+              {diff.leftLabel} ({formatByteSize(diff.leftSize ?? 0)}) → {diff.rightLabel} (
+              {formatByteSize(diff.rightSize ?? 0)})
+            </span>
+            <span className="large-diff-stats">
+              <span className="stat-add">+{diff.addedLines ?? 0}</span>
+              <span className="stat-del">-{diff.deletedLines ?? 0}</span>
+            </span>
+            <span className="large-diff-hint">
+              {diff.hunksTruncated
+                ? t("diff.largeTruncated", {
+                    shown: largeHunks.length,
+                    total: diff.totalHunks ?? largeHunks.length,
+                  })
+                : t("diff.largeHint")}
+            </span>
+          </div>
+
+          {diff.isLockFile && !largeExpanded ? (
+            <div className="large-diff-collapsed">
+              <div className="large-diff-collapsed-title">
+                {t("diff.largeLockCollapsedTitle")}
+              </div>
+              <div className="large-diff-collapsed-desc">
+                {t("diff.largeLockCollapsedDesc")}
+              </div>
+              <button
+                className="btn btn-sm btn-primary"
+                onClick={() => setLargeExpanded(true)}
+              >
+                {t("diff.largeShowHunks")}
+              </button>
+            </div>
+          ) : largeHunks.length === 0 ? (
+            <div className="diff-placeholder">{t("diff.noChanges")}</div>
+          ) : (
+            <div
+              className={`unified-diff-scroll ${wordWrap ? "is-wrap" : ""}`}
+              ref={unifiedRef}
+              style={{ fontSize: `${fontSize}px` }}
+            >
+              {largeHunks.slice(0, visibleLargeHunks).map((hunk, hIdx) => (
+                <div key={`lhunk-${hIdx}`} className="large-diff-hunk">
+                  <div
+                    data-hunk-idx={hIdx}
+                    className={`unified-hunk-header ${activeIndex === hIdx ? "is-active" : ""}`}
+                  >
+                    <span>{hunk.header}</span>
+                  </div>
+                  {hunk.lines.map((line, lIdx) => (
+                    <div
+                      key={`ll-${hIdx}-${lIdx}`}
+                      className={`unified-row kind-${line.kind}`}
+                    >
+                      <span className="unified-ln">{line.leftLine ?? ""}</span>
+                      <span className="unified-ln">{line.rightLine ?? ""}</span>
+                      <span className="unified-sign">
+                        {line.kind === "added" ? "+" : line.kind === "deleted" ? "-" : " "}
+                      </span>
+                      <span className="unified-text">
+                        {line.text}
+                        {line.truncated && (
+                          <span className="large-line-trunc-badge">
+                            {t("diff.largeLineTruncated")}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+              {visibleLargeHunks < largeHunks.length && (
+                <div className="large-diff-more-bar">
+                  <button
+                    className="btn btn-sm"
+                    onClick={() =>
+                      setVisibleLargeHunks((v) => Math.min(largeHunks.length, v + 60))
+                    }
+                  >
+                    {t("diff.largeLoadMore", {
+                      remaining: largeHunks.length - visibleLargeHunks,
+                    })}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => setVisibleLargeHunks(largeHunks.length)}
+                  >
+                    {t("diff.largeShowAll", { count: largeHunks.length })}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       ) : diffMode === "unified" ? (
         <div
           className={`unified-diff-scroll ${wordWrap ? "is-wrap" : ""}`}

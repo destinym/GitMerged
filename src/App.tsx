@@ -55,7 +55,6 @@ import {
   AI_CONFIG_CHANGED_EVENT,
   AiSettingsModal,
   getAiConfigSummary,
-  hydrateAiSettingsFromDisk,
   isAiConfigured,
   loadActiveAiProfile,
   loadActiveTemplateId,
@@ -70,6 +69,7 @@ import {
   setActiveAiProfile,
   supportsSkills,
 } from "./components/AiSettingsModal";
+import { storeGet, storeRemove, storeSet } from "./store";
 import { ResizeHandle, usePersistedSize } from "./components/ResizeHandle";
 import { useI18n } from "./i18n";
 
@@ -88,7 +88,7 @@ const FOCUS_FETCH_COOLDOWN_MS = 60_000;
 
 function loadAutoFetchMinutes(): AutoFetchMinutes {
   try {
-    const raw = localStorage.getItem(AUTO_FETCH_MINUTES_KEY);
+    const raw = storeGet(AUTO_FETCH_MINUTES_KEY);
     if (raw !== null) {
       const n = Number(raw);
       if ((AUTO_FETCH_OPTIONS as readonly number[]).includes(n)) {
@@ -103,7 +103,7 @@ function loadAutoFetchMinutes(): AutoFetchMinutes {
 
 function saveAutoFetchMinutes(minutes: AutoFetchMinutes) {
   try {
-    localStorage.setItem(AUTO_FETCH_MINUTES_KEY, String(minutes));
+    storeSet(AUTO_FETCH_MINUTES_KEY, String(minutes));
   } catch {
     // ignore storage errors
   }
@@ -155,10 +155,15 @@ function getDefaultPrTargetBranch(repo: RepoInfo | null): string {
 function hasRemoteStateChanged(prev: RepoInfo, next: RepoInfo): boolean {
   if (
     prev.branch !== next.branch ||
+    (prev.headHash ?? "") !== (next.headHash ?? "") ||
+    prev.isMerging !== next.isMerging ||
+    prev.isRebasing !== next.isRebasing ||
     prev.behindCount !== next.behindCount ||
     prev.aheadCount !== next.aheadCount ||
     prev.changesCount !== next.changesCount ||
     prev.stashesCount !== next.stashesCount ||
+    prev.tagsCount !== next.tagsCount ||
+    prev.conflicts.length !== next.conflicts.length ||
     prev.branches.length !== next.branches.length
   ) {
     return true;
@@ -190,7 +195,7 @@ function formatSyncTime(ts: number | null, neverLabel: string): string {
 
 function loadRecentRepos(): string[] {
   try {
-    const raw = localStorage.getItem(RECENT_REPOS_KEY);
+    const raw = storeGet(RECENT_REPOS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
@@ -204,7 +209,7 @@ function loadRecentRepos(): string[] {
 
 function saveRecentRepos(paths: string[]) {
   try {
-    localStorage.setItem(RECENT_REPOS_KEY, JSON.stringify(paths.slice(0, MAX_RECENT_REPOS)));
+    storeSet(RECENT_REPOS_KEY, JSON.stringify(paths.slice(0, MAX_RECENT_REPOS)));
   } catch {
     // ignore storage errors
   }
@@ -216,7 +221,7 @@ export function App() {
   const [recentRepos, setRecentRepos] = useState<string[]>(loadRecentRepos);
   const [openRepoTabs, setOpenRepoTabs] = useState<string[]>(() => {
     try {
-      const raw = localStorage.getItem(OPEN_TABS_KEY);
+      const raw = storeGet(OPEN_TABS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
@@ -228,9 +233,12 @@ export function App() {
     }
     return [];
   });
+  const [tabChangeCounts, setTabChangeCounts] = useState<Record<string, number>>({});
+  const openRepoTabsRef = useRef<string[]>(openRepoTabs);
+  openRepoTabsRef.current = openRepoTabs;
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     try {
-      return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
+      return storeGet(THEME_KEY) === "light" ? "light" : "dark";
     } catch {
       return "dark";
     }
@@ -239,7 +247,7 @@ export function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     try {
-      localStorage.setItem(THEME_KEY, theme);
+      storeSet(THEME_KEY, theme);
     } catch {
       // ignore
     }
@@ -264,7 +272,7 @@ export function App() {
   );
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
-      return localStorage.getItem("gitmerged.layout.sidebarCollapsed") === "1";
+      return storeGet("gitmerged.layout.sidebarCollapsed") === "1";
     } catch {
       return false;
     }
@@ -273,7 +281,7 @@ export function App() {
     setSidebarCollapsed((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem("gitmerged.layout.sidebarCollapsed", next ? "1" : "0");
+        storeSet("gitmerged.layout.sidebarCollapsed", next ? "1" : "0");
       } catch {
         // ignore
       }
@@ -373,8 +381,6 @@ export function App() {
   triggerUpdateCheckRef.current = triggerUpdateCheck;
 
   useEffect(() => {
-    void hydrateAiSettingsFromDisk();
-
     const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
     const STARTUP_DELAY_MS = 3000;
     const STARTUP_RETRY_DELAY_MS = 2 * 60 * 1000; // 2 minutes
@@ -535,6 +541,108 @@ export function App() {
   const silentFetchingRef = useRef(false);
   const lastFetchedAtRef = useRef<number | null>(null);
   const repoMutationSeqRef = useRef(0);
+  const localSyncingRef = useRef(false);
+  const lastLocalSyncAtRef = useRef<number>(0);
+
+  // Keep active repo's tab count immediately synchronized
+  useEffect(() => {
+    if (!repo?.path) return;
+    setTabChangeCounts((prev) =>
+      prev[repo.path] === repo.changesCount
+        ? prev
+        : { ...prev, [repo.path]: repo.changesCount }
+    );
+  }, [repo?.path, repo?.changesCount]);
+
+  const runSilentLocalSync = useCallback(async () => {
+    if (document.hidden || localSyncingRef.current || busyRef.current) return;
+    const activePath = repoPathRef.current;
+    const tabs = openRepoTabsRef.current;
+    if (!activePath && tabs.length === 0) return;
+
+    localSyncingRef.current = true;
+    lastLocalSyncAtRef.current = Date.now();
+    const seqAtStart = repoMutationSeqRef.current;
+    try {
+      if (activePath) {
+        const info = await invoke<RepoInfo>("refresh_repo", { repoPath: activePath });
+        if (repoPathRef.current === activePath && repoMutationSeqRef.current === seqAtStart) {
+          const prev = repoRef.current;
+          if (!prev || prev.path !== activePath || hasRemoteStateChanged(prev, info)) {
+            setRepo(info);
+            bumpRefresh();
+          }
+          setTabChangeCounts((prevCounts) =>
+            prevCounts[activePath] === info.changesCount
+              ? prevCounts
+              : { ...prevCounts, [activePath]: info.changesCount }
+          );
+        }
+      }
+
+      const otherTabs = tabs.filter((p) => p !== activePath);
+      if (otherTabs.length > 0) {
+        const counts = await invoke<Record<string, number>>("repo_changes_counts_cmd", {
+          paths: otherTabs,
+        });
+        setTabChangeCounts((prevCounts) => {
+          let changed = false;
+          const next = { ...prevCounts };
+          for (const p of otherTabs) {
+            const c = counts[p] ?? 0;
+            if (next[p] !== c) {
+              next[p] = c;
+              changed = true;
+            }
+          }
+          return changed ? next : prevCounts;
+        });
+      }
+    } catch {
+      // ignore transient local sync errors
+    } finally {
+      localSyncingRef.current = false;
+    }
+  }, [bumpRefresh]);
+
+  // Refresh local repo state + multi-repo tab change counts on window focus & foreground poll
+  useEffect(() => {
+    const LOCAL_POLL_MS = 5000;
+    const FOCUS_THROTTLE_MS = 1000;
+
+    const onWake = () => {
+      if (document.hidden) return;
+      if (Date.now() - lastLocalSyncAtRef.current >= FOCUS_THROTTLE_MS) {
+        void runSilentLocalSync();
+      }
+    };
+
+    const pollId = window.setInterval(() => {
+      void runSilentLocalSync();
+    }, LOCAL_POLL_MS);
+
+    window.addEventListener("focus", onWake);
+    document.addEventListener("visibilitychange", onWake);
+    return () => {
+      window.clearInterval(pollId);
+      window.removeEventListener("focus", onWake);
+      document.removeEventListener("visibilitychange", onWake);
+    };
+  }, [runSilentLocalSync]);
+
+  // Refresh tab badges whenever openRepoTabs list changes
+  useEffect(() => {
+    if (openRepoTabs.length === 0) return;
+    void invoke<Record<string, number>>("repo_changes_counts_cmd", {
+      paths: openRepoTabs,
+    })
+      .then((counts) => {
+        setTabChangeCounts((prev) => ({ ...prev, ...counts }));
+      })
+      .catch(() => {
+        // ignore
+      });
+  }, [openRepoTabs]);
 
   const runSilentFetch = useCallback(
     async (targetRepoPath?: string) => {
@@ -614,7 +722,7 @@ export function App() {
 
   const recordOpenedRepo = (repoPath: string) => {
     try {
-      localStorage.setItem(LAST_REPO_KEY, repoPath);
+      storeSet(LAST_REPO_KEY, repoPath);
     } catch {
       // ignore storage errors
     }
@@ -626,7 +734,7 @@ export function App() {
     setOpenRepoTabs((prev) => {
       const next = prev.includes(repoPath) ? prev : [...prev, repoPath];
       try {
-        localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(next));
+        storeSet(OPEN_TABS_KEY, JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -638,7 +746,7 @@ export function App() {
     setOpenRepoTabs((prev) => {
       const next = prev.filter((p) => p !== tabPath);
       try {
-        localStorage.setItem(OPEN_TABS_KEY, JSON.stringify(next));
+        storeSet(OPEN_TABS_KEY, JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -648,7 +756,7 @@ export function App() {
         } else {
           setRepo(null);
           try {
-            localStorage.removeItem(LAST_REPO_KEY);
+            storeRemove(LAST_REPO_KEY);
           } catch {
             // ignore
           }
@@ -696,7 +804,7 @@ export function App() {
   // Auto-restore last opened repository on startup
   useEffect(() => {
     try {
-      const last = localStorage.getItem(LAST_REPO_KEY);
+      const last = storeGet(LAST_REPO_KEY);
       if (last) {
         void openRepoByPath(last, true);
       }
@@ -1555,6 +1663,9 @@ export function App() {
               {openRepoTabs.map((tabPath) => {
                 const isActive = repo?.path === tabPath;
                 const name = tabPath.split("/").pop() || tabPath;
+                const tabChanges = isActive
+                  ? (repo?.changesCount ?? 0)
+                  : (tabChangeCounts[tabPath] ?? 0);
                 return (
                   <div
                     key={tabPath}
@@ -1568,6 +1679,11 @@ export function App() {
                     <span className="repo-tab-name">{name}</span>
                     {isActive && repo && (
                       <span className="repo-tab-branch">{repo.branch}</span>
+                    )}
+                    {tabChanges > 0 && (
+                      <span className="repo-tab-count" title={`${tabChanges}`}>
+                        {tabChanges}
+                      </span>
                     )}
                     <button
                       className="repo-tab-close"

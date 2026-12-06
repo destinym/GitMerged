@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, Folder, FolderOpen, GitBranch, Tag } from "l
 import type { BranchEntry } from "../types";
 import { useI18n } from "../i18n";
 
-interface FolderNode {
+export interface FolderNode {
   type: "folder";
   key: string;
   name: string;
@@ -11,13 +11,13 @@ interface FolderNode {
   branchCount: number;
 }
 
-interface BranchLeafNode {
+export interface BranchLeafNode {
   type: "branch";
   name: string;
   branch: BranchEntry;
 }
 
-type TreeNode = FolderNode | BranchLeafNode;
+export type TreeNode = FolderNode | BranchLeafNode;
 
 interface BranchTreeProps {
   branches: BranchEntry[];
@@ -99,7 +99,7 @@ function sortTreeNodes(nodes: TreeNode[]): TreeNode[] {
   });
 }
 
-function buildBranchTree(branches: BranchEntry[], keyPrefix: string): TreeNode[] {
+export function buildBranchTree(branches: BranchEntry[], keyPrefix: string): TreeNode[] {
   const root: TreeNode[] = [];
   for (const b of branches) {
     const segments = b.name.split("/").filter(Boolean);

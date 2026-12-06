@@ -1,7 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  GitBranch,
   GitCommitHorizontal,
+  Globe,
   Search,
   RefreshCw,
   GitCompareArrows,
@@ -13,6 +20,8 @@ import {
   History,
   X,
 } from "lucide-react";
+import { buildBranchTree, type TreeNode as BranchTreeNode } from "./BranchTree";
+import { storeGet, storeSet } from "../store";
 import type {
   BranchEntry,
   ChangedFile,
@@ -122,6 +131,19 @@ function classifyRef(refText: string): "head" | "remote" | "tag" | "local" {
   return "local";
 }
 
+const LOG_BRANCH_SCOPE_KEY = "gitmerged.log.branchScope";
+const SCOPE_HEAD = "__head__";
+const SCOPE_LOCAL = "__local__";
+const SCOPE_ALL = "__all__";
+
+function loadDefaultBranchScope(): string {
+  const saved = storeGet(LOG_BRANCH_SCOPE_KEY);
+  if (saved === SCOPE_HEAD || saved === SCOPE_LOCAL || saved === SCOPE_ALL) {
+    return saved;
+  }
+  return SCOPE_HEAD;
+}
+
 export function GitLogView({
   repoPath,
   branches,
@@ -154,8 +176,158 @@ export function GitLogView({
       return next;
     });
   };
-  const [branchFilter, setBranchFilter] = useState<string>("");
+  const [branchFilter, setBranchFilter] = useState<string>(loadDefaultBranchScope);
+  const [branchMenuOpen, setBranchMenuOpen] = useState(false);
+  const [branchSearch, setBranchSearch] = useState("");
+  const [localGroupOpen, setLocalGroupOpen] = useState(true);
+  const [remoteGroupOpen, setRemoteGroupOpen] = useState(false);
+  const [openBranchFolders, setOpenBranchFolders] = useState<Set<string>>(() => new Set());
+  const branchMenuRef = useRef<HTMLDivElement | null>(null);
+  const branchSearchRef = useRef<HTMLInputElement | null>(null);
   const [authorFilter, setAuthorFilter] = useState<string>("");
+
+  const toggleBranchFolder = (key: string) => {
+    setOpenBranchFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const selectBranchFilter = (next: string) => {
+    setBranchFilter(next);
+    setBranchMenuOpen(false);
+    setBranchSearch("");
+    if (next === SCOPE_HEAD || next === SCOPE_LOCAL || next === SCOPE_ALL) {
+      storeSet(LOG_BRANCH_SCOPE_KEY, next);
+    }
+  };
+
+  useEffect(() => {
+    if (!branchMenuOpen) return;
+    window.requestAnimationFrame(() => branchSearchRef.current?.focus());
+    const onDocClick = (e: MouseEvent) => {
+      if (branchMenuRef.current && !branchMenuRef.current.contains(e.target as Node)) {
+        setBranchMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setBranchMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [branchMenuOpen]);
+
+  const currentBranchName = useMemo(
+    () => branches.find((b) => b.isCurrent)?.name ?? "HEAD",
+    [branches]
+  );
+  const localBranches = useMemo(
+    () =>
+      branches
+        .filter((b) => !b.isRemote)
+        .sort((a, b) => (a.isCurrent === b.isCurrent ? a.name.localeCompare(b.name) : a.isCurrent ? -1 : 1)),
+    [branches]
+  );
+  const remoteBranches = useMemo(
+    () => branches.filter((b) => b.isRemote).sort((a, b) => a.name.localeCompare(b.name)),
+    [branches]
+  );
+  const trimmedBranchSearch = branchSearch.trim().toLowerCase();
+  const filteredLocalBranches = useMemo(
+    () =>
+      trimmedBranchSearch
+        ? localBranches.filter((b) => b.name.toLowerCase().includes(trimmedBranchSearch))
+        : localBranches,
+    [localBranches, trimmedBranchSearch]
+  );
+  const filteredRemoteBranches = useMemo(
+    () =>
+      trimmedBranchSearch
+        ? remoteBranches.filter((b) => b.name.toLowerCase().includes(trimmedBranchSearch))
+        : remoteBranches,
+    [remoteBranches, trimmedBranchSearch]
+  );
+  const localBranchTree = useMemo(
+    () => buildBranchTree(filteredLocalBranches, "log-local"),
+    [filteredLocalBranches]
+  );
+  const remoteBranchTreeRaw = useMemo(
+    () => buildBranchTree(filteredRemoteBranches, "log-remote"),
+    [filteredRemoteBranches]
+  );
+  // If all remote branches live under a single remote (e.g. `origin`), unwrap that
+  // redundant top-level folder so expanding "远端分支" shows branches/folders in 1 click.
+  const singleRemoteName =
+    remoteBranchTreeRaw.length === 1 && remoteBranchTreeRaw[0].type === "folder"
+      ? remoteBranchTreeRaw[0].name
+      : null;
+  const remoteBranchTree = singleRemoteName
+    ? (remoteBranchTreeRaw[0] as Extract<BranchTreeNode, { type: "folder" }>).children
+    : remoteBranchTreeRaw;
+
+  const renderBranchTreeNodes = (nodes: BranchTreeNode[], depth: number): ReactNode =>
+    nodes.map((node) => {
+      if (node.type === "folder") {
+        const isOpen = Boolean(trimmedBranchSearch) || openBranchFolders.has(node.key);
+        return (
+          <div key={node.key}>
+            <button
+              type="button"
+              className="log-branch-item log-branch-folder"
+              style={{ paddingLeft: `${12 + depth * 14}px` }}
+              onClick={() => toggleBranchFolder(node.key)}
+            >
+              <span className="log-branch-chevron">
+                {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+              </span>
+              {isOpen ? (
+                <FolderOpen size={12} className="icon-folder" />
+              ) : (
+                <Folder size={12} className="icon-folder" />
+              )}
+              <span className="log-branch-item-name" title={node.name}>
+                {node.name}
+              </span>
+              <span className="log-branch-item-meta">{node.branchCount}</span>
+            </button>
+            {isOpen && renderBranchTreeNodes(node.children, depth + 1)}
+          </div>
+        );
+      }
+      const b = node.branch;
+      const isSelected = branchFilter === b.name;
+      return (
+        <button
+          key={b.name}
+          type="button"
+          className={`log-branch-item ${isSelected ? "is-active" : ""}`}
+          style={{ paddingLeft: `${12 + depth * 14}px` }}
+          onClick={() => selectBranchFilter(b.name)}
+        >
+          <span className="log-branch-chevron" />
+          <GitBranch size={12} className={b.isCurrent ? "icon-accent" : "muted-icon"} />
+          <span className="log-branch-item-name" title={b.name}>
+            {node.name}
+          </span>
+          {b.isCurrent && <span className="log-branch-head-tag">HEAD</span>}
+          {isSelected && <Check size={12} className="icon-accent" />}
+        </button>
+      );
+    });
+  const activeBranchLabel = useMemo(() => {
+    if (branchFilter === SCOPE_HEAD) {
+      return `${t("log.currentBranchScope")} (${currentBranchName})`;
+    }
+    if (branchFilter === SCOPE_LOCAL) return t("log.localBranchesScope");
+    if (branchFilter === SCOPE_ALL || !branchFilter) return t("log.allBranches");
+    return branchFilter;
+  }, [branchFilter, currentBranchName, t]);
   const [searchQuery, setSearchQuery] = useState("");
   const [commits, setCommits] = useState<CommitEntry[]>([]);
   const [loadingLog, setLoadingLog] = useState(false);
@@ -388,18 +560,139 @@ export function GitLogView({
         <div className="toolbar-left">
           <GitCommitHorizontal size={15} />
           <span className="view-title">{t("log.title")}</span>
-          <select
-            className="select-input"
-            value={branchFilter}
-            onChange={(e) => setBranchFilter(e.target.value)}
-          >
-            <option value="">{t("log.allBranches")}</option>
-            {branches.map((b) => (
-              <option key={b.name} value={b.name}>
-                {b.isRemote ? t("log.remotePrefix", { name: b.name }) : b.name}
-              </option>
-            ))}
-          </select>
+          <div className="log-branch-picker" ref={branchMenuRef}>
+            <button
+              type="button"
+              className={`select-input log-branch-trigger ${branchMenuOpen ? "is-open" : ""}`}
+              onClick={() => {
+                setBranchMenuOpen((v) => !v);
+                setBranchSearch("");
+              }}
+              title={activeBranchLabel}
+            >
+              <GitBranch size={12} className="muted-icon" />
+              <span className="log-branch-trigger-text">{activeBranchLabel}</span>
+              <ChevronDown size={12} className="muted-icon" />
+            </button>
+            {branchMenuOpen && (
+              <div className="log-branch-popover">
+                <div className="log-branch-search">
+                  <Search size={12} className="muted-icon" />
+                  <input
+                    ref={branchSearchRef}
+                    type="text"
+                    placeholder={t("log.branchSearchPlaceholder")}
+                    value={branchSearch}
+                    onChange={(e) => setBranchSearch(e.target.value)}
+                  />
+                  {branchSearch && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => setBranchSearch("")}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="log-branch-list">
+                  {!trimmedBranchSearch && (
+                    <div className="log-branch-scopes">
+                      <button
+                        type="button"
+                        className={`log-branch-item ${branchFilter === SCOPE_HEAD ? "is-active" : ""}`}
+                        onClick={() => selectBranchFilter(SCOPE_HEAD)}
+                      >
+                        <Check
+                          size={12}
+                          className={branchFilter === SCOPE_HEAD ? "icon-accent" : "icon-placeholder"}
+                        />
+                        <span className="log-branch-item-name">{t("log.currentBranchScope")}</span>
+                        <span className="log-branch-item-meta">{currentBranchName}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`log-branch-item ${branchFilter === SCOPE_LOCAL ? "is-active" : ""}`}
+                        onClick={() => selectBranchFilter(SCOPE_LOCAL)}
+                      >
+                        <Check
+                          size={12}
+                          className={branchFilter === SCOPE_LOCAL ? "icon-accent" : "icon-placeholder"}
+                        />
+                        <span className="log-branch-item-name">{t("log.localBranchesScope")}</span>
+                        <span className="log-branch-item-meta">{localBranches.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`log-branch-item ${branchFilter === SCOPE_ALL ? "is-active" : ""}`}
+                        onClick={() => selectBranchFilter(SCOPE_ALL)}
+                      >
+                        <Check
+                          size={12}
+                          className={branchFilter === SCOPE_ALL ? "icon-accent" : "icon-placeholder"}
+                        />
+                        <span className="log-branch-item-name">{t("log.allBranches")}</span>
+                        <span className="log-branch-item-meta">{branches.length}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {localBranchTree.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className="log-branch-group-toggle"
+                        onClick={() => setLocalGroupOpen((v) => !v)}
+                      >
+                        {localGroupOpen || Boolean(trimmedBranchSearch) ? (
+                          <ChevronDown size={11} />
+                        ) : (
+                          <ChevronRight size={11} />
+                        )}
+                        <GitBranch size={11} />
+                        <span>{t("log.localGroup")}</span>
+                        <span className="log-branch-item-meta">{filteredLocalBranches.length}</span>
+                      </button>
+                      {(localGroupOpen || Boolean(trimmedBranchSearch)) &&
+                        renderBranchTreeNodes(localBranchTree, 0)}
+                    </>
+                  )}
+
+                  {remoteBranchTree.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className="log-branch-group-toggle"
+                        onClick={() => setRemoteGroupOpen((v) => !v)}
+                      >
+                        {remoteGroupOpen || Boolean(trimmedBranchSearch) ? (
+                          <ChevronDown size={11} />
+                        ) : (
+                          <ChevronRight size={11} />
+                        )}
+                        <Globe size={11} />
+                        <span>
+                          {singleRemoteName
+                            ? `${t("log.remoteGroup")} (${singleRemoteName})`
+                            : t("log.remoteGroup")}
+                        </span>
+                        <span className="log-branch-item-meta">{filteredRemoteBranches.length}</span>
+                      </button>
+                      {(remoteGroupOpen || Boolean(trimmedBranchSearch)) &&
+                        renderBranchTreeNodes(remoteBranchTree, 0)}
+                    </>
+                  )}
+
+                  {trimmedBranchSearch &&
+                    filteredLocalBranches.length === 0 &&
+                    filteredRemoteBranches.length === 0 && (
+                      <div className="log-branch-empty">{t("log.noBranchMatch")}</div>
+                    )}
+                </div>
+              </div>
+            )}
+          </div>
           <select
             className="select-input author-select"
             value={authorFilter}
