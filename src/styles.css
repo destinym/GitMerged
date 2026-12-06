@@ -2387,6 +2387,19 @@ body,
   color: #6ea8ff;
 }
 
+.update-available-btn {
+  border-color: rgba(53, 116, 240, 0.55);
+  background: rgba(53, 116, 240, 0.14);
+  color: var(--accent-hover, #6ea8ff);
+  font-weight: 500;
+}
+
+.update-available-btn:hover {
+  border-color: rgba(53, 116, 240, 0.8);
+  background: rgba(53, 116, 240, 0.24);
+  color: #8ab8ff;
+}
+
 .update-notes-pre {
   max-height: 220px;
   border: 1px solid var(--border);

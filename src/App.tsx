@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import type { Update } from "@tauri-apps/plugin-updater";
 import {
   FolderOpen,
   RefreshCw,
@@ -301,7 +302,7 @@ export function App() {
         setGlobalAiSettingsOpen(true);
       }),
       listen("menu:check-update", () => {
-        void runUpdateCheck(false, setUpdateModal);
+        void triggerUpdateCheckRef.current(false);
       }),
     ]).then((fns) => {
       if (!active) {
@@ -334,13 +335,89 @@ export function App() {
     setGlobalAiSettingsOpen(true);
   };
   const [updateModal, setUpdateModal] = useState<UpdateModalState | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
+  const dismissedUpdateVersionRef = useRef<string | null>(null);
+  const lastUpdateCheckAtRef = useRef<number>(0);
+  const updateCheckInFlightRef = useRef<boolean>(false);
+
+  const triggerUpdateCheck = useCallback(async (silent: boolean) => {
+    if (updateCheckInFlightRef.current) {
+      if (!silent) {
+        setUpdateModal((prev) => prev ?? { status: "checking" });
+      }
+      return "up-to-date" as const;
+    }
+    updateCheckInFlightRef.current = true;
+    try {
+      const outcome = await runUpdateCheck({
+        silent,
+        onState: setUpdateModal,
+        onAvailable: (upd) => {
+          setAvailableUpdate(upd);
+        },
+        shouldOpenModal: (upd) => dismissedUpdateVersionRef.current !== upd.version,
+      });
+      if (outcome !== "error") {
+        lastUpdateCheckAtRef.current = Date.now();
+        if (outcome === "up-to-date") {
+          setAvailableUpdate(null);
+        }
+      }
+      return outcome;
+    } finally {
+      updateCheckInFlightRef.current = false;
+    }
+  }, []);
+
+  const triggerUpdateCheckRef = useRef(triggerUpdateCheck);
+  triggerUpdateCheckRef.current = triggerUpdateCheck;
 
   useEffect(() => {
     void hydrateAiSettingsFromDisk();
-    const timer = window.setTimeout(() => {
-      void runUpdateCheck(true, setUpdateModal);
-    }, 3000);
-    return () => window.clearTimeout(timer);
+
+    const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
+    const STARTUP_DELAY_MS = 3000;
+    const STARTUP_RETRY_DELAY_MS = 2 * 60 * 1000; // 2 minutes
+
+    let cancelled = false;
+    let retryTimer: number | undefined;
+
+    const startupTimer = window.setTimeout(() => {
+      void triggerUpdateCheckRef.current(true).then((outcome) => {
+        if (!cancelled && outcome === "error") {
+          retryTimer = window.setTimeout(() => {
+            if (!cancelled) {
+              void triggerUpdateCheckRef.current(true);
+            }
+          }, STARTUP_RETRY_DELAY_MS);
+        }
+      });
+    }, STARTUP_DELAY_MS);
+
+    const intervalId = window.setInterval(() => {
+      void triggerUpdateCheckRef.current(true);
+    }, CHECK_INTERVAL_MS);
+
+    const onWindowActive = () => {
+      if (document.visibilityState === "hidden") return;
+      if (
+        lastUpdateCheckAtRef.current > 0 &&
+        Date.now() - lastUpdateCheckAtRef.current >= CHECK_INTERVAL_MS
+      ) {
+        void triggerUpdateCheckRef.current(true);
+      }
+    };
+    window.addEventListener("focus", onWindowActive);
+    document.addEventListener("visibilitychange", onWindowActive);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(startupTimer);
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", onWindowActive);
+      document.removeEventListener("visibilitychange", onWindowActive);
+    };
   }, []);
   const [aiConfig, setAiConfig] = useState(loadAiConfig);
   const [aiProfiles, setAiProfiles] = useState(loadAiProfiles);
@@ -1161,6 +1238,20 @@ export function App() {
               <circle cx="512" cy="730" r="40" fill="#1e2027" />
             </svg>
             <span className="brand-name">GitMerged</span>
+            {!repo && availableUpdate && (
+              <button
+                className="lang-btn update-available-btn has-tooltip"
+                onClick={() =>
+                  setUpdateModal({ status: "available", update: availableUpdate })
+                }
+                data-tooltip={t("update.badgeTooltip", {
+                  version: availableUpdate.version,
+                })}
+              >
+                <Sparkles size={11} />
+                <span>{t("update.badge", { version: availableUpdate.version })}</span>
+              </button>
+            )}
           </div>
           <button
             className="icon-btn has-tooltip tooltip-right"
@@ -1864,6 +1955,21 @@ export function App() {
                   </div>
                 )}
               </div>
+              {availableUpdate && (
+                <button
+                  className="lang-btn update-available-btn has-tooltip tooltip-right"
+                  onClick={() =>
+                    setUpdateModal({ status: "available", update: availableUpdate })
+                  }
+                  data-tooltip={t("update.badgeTooltip", {
+                    version: availableUpdate.version,
+                  })}
+                  style={{ marginLeft: "6px" }}
+                >
+                  <Sparkles size={12} />
+                  <span>{t("update.badge", { version: availableUpdate.version })}</span>
+                </button>
+              )}
             </div>
 
             <div className="tab-body">
@@ -2303,7 +2409,14 @@ export function App() {
       )}
 
       {updateModal && (
-        <UpdateModal state={updateModal} onUpdateState={setUpdateModal} />
+        <UpdateModal
+          state={updateModal}
+          onUpdateState={setUpdateModal}
+          onRetry={() => void triggerUpdateCheck(false)}
+          onDismissAvailable={(version) => {
+            dismissedUpdateVersionRef.current = version;
+          }}
+        />
       )}
 
       {globalAiSettingsOpen && (

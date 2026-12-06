@@ -5,7 +5,9 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { CheckCircle2, Download, ExternalLink, RefreshCw, Sparkles, X } from "lucide-react";
 import { useI18n } from "../i18n";
 
-const RELEASES_URL = "https://github.com/destinym/gitmerged/releases/latest";
+const RELEASES_URL = "https://github.com/destinym/GitMerged/releases/latest";
+
+export type UpdateCheckOutcome = "available" | "up-to-date" | "error";
 
 export interface UpdateModalState {
   status: "checking" | "available" | "up-to-date" | "downloading" | "error";
@@ -13,46 +15,93 @@ export interface UpdateModalState {
   error?: string;
 }
 
+export interface RunUpdateCheckOptions {
+  silent: boolean;
+  onState: (next: UpdateModalState | null) => void;
+  onAvailable?: (update: Update) => void;
+  shouldOpenModal?: (update: Update) => boolean;
+}
+
 interface UpdateModalProps {
   state: UpdateModalState;
   onUpdateState: (next: UpdateModalState | null) => void;
+  onRetry?: () => void;
+  onDismissAvailable?: (version: string) => void;
 }
 
-export async function runUpdateCheck(
-  silent: boolean,
-  onState: (next: UpdateModalState | null) => void
-) {
+async function checkWithRetry(): Promise<Update | null> {
+  try {
+    return await check({ timeout: 20000 });
+  } catch (firstErr) {
+    await new Promise((r) => window.setTimeout(r, 1200));
+    try {
+      return await check({ timeout: 20000 });
+    } catch {
+      throw firstErr;
+    }
+  }
+}
+
+export async function runUpdateCheck({
+  silent,
+  onState,
+  onAvailable,
+  shouldOpenModal,
+}: RunUpdateCheckOptions): Promise<UpdateCheckOutcome> {
   if (!silent) {
     onState({ status: "checking" });
   }
   try {
-    const update = await check();
+    const update = await checkWithRetry();
     if (update) {
-      onState({ status: "available", update });
-    } else if (!silent) {
+      onAvailable?.(update);
+      if (!silent || !shouldOpenModal || shouldOpenModal(update)) {
+        onState({ status: "available", update });
+      }
+      return "available";
+    }
+    if (!silent) {
       onState({ status: "up-to-date" });
     }
+    return "up-to-date";
   } catch (e) {
     if (!silent) {
       onState({ status: "error", error: String(e) });
     }
+    return "error";
   }
 }
 
-export function UpdateModal({ state, onUpdateState }: UpdateModalProps) {
+export function UpdateModal({
+  state,
+  onUpdateState,
+  onRetry,
+  onDismissAvailable,
+}: UpdateModalProps) {
   const { t } = useI18n();
   const [downloadedBytes, setDownloadedBytes] = useState(0);
   const [totalBytes, setTotalBytes] = useState<number | null>(null);
 
+  const handleClose = () => {
+    if (state.status === "downloading") return;
+    if (state.status === "available" && state.update) {
+      onDismissAvailable?.(state.update.version);
+    }
+    onUpdateState(null);
+  };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && state.status !== "downloading") {
+        if (state.status === "available" && state.update) {
+          onDismissAvailable?.(state.update.version);
+        }
         onUpdateState(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [state.status, onUpdateState]);
+  }, [state.status, state.update, onUpdateState, onDismissAvailable]);
 
   const handleInstall = async () => {
     const upd = state.update;
@@ -88,9 +137,7 @@ export function UpdateModal({ state, onUpdateState }: UpdateModalProps) {
   return (
     <div
       className="modal-backdrop"
-      onClick={() => {
-        if (state.status !== "downloading") onUpdateState(null);
-      }}
+      onClick={handleClose}
     >
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
@@ -101,7 +148,7 @@ export function UpdateModal({ state, onUpdateState }: UpdateModalProps) {
           <button
             className="icon-btn"
             disabled={state.status === "downloading"}
-            onClick={() => onUpdateState(null)}
+            onClick={handleClose}
           >
             <X size={14} />
           </button>
@@ -169,7 +216,7 @@ export function UpdateModal({ state, onUpdateState }: UpdateModalProps) {
 
           {state.status === "available" && (
             <>
-              <button className="btn btn-sm" onClick={() => onUpdateState(null)}>
+              <button className="btn btn-sm" onClick={handleClose}>
                 {t("update.later")}
               </button>
               <button className="btn btn-sm btn-primary" onClick={() => void handleInstall()}>
@@ -184,10 +231,23 @@ export function UpdateModal({ state, onUpdateState }: UpdateModalProps) {
             </button>
           )}
 
-          {(state.status === "up-to-date" || state.status === "error") && (
-            <button className="btn btn-sm btn-primary" onClick={() => onUpdateState(null)}>
+          {state.status === "up-to-date" && (
+            <button className="btn btn-sm btn-primary" onClick={handleClose}>
               {t("update.close")}
             </button>
+          )}
+
+          {state.status === "error" && (
+            <>
+              {onRetry && (
+                <button className="btn btn-sm" onClick={onRetry}>
+                  <RefreshCw size={12} /> {t("update.retry")}
+                </button>
+              )}
+              <button className="btn btn-sm btn-primary" onClick={handleClose}>
+                {t("update.close")}
+              </button>
+            </>
           )}
         </div>
       </div>
