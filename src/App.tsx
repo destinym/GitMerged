@@ -262,6 +262,10 @@ export function App() {
   const [compareBranch, setCompareBranch] = useState<string | null>(null);
   const [selectedConflict, setSelectedConflict] = useState<string | null>(null);
   const [mergeData, setMergeData] = useState<ThreeWayMergeData | null>(null);
+  const [resolvedConflictFiles, setResolvedConflictFiles] = useState<string[]>([]);
+  const [reviewingMergeAi, setReviewingMergeAi] = useState(false);
+  const [mergeReviewOutput, setMergeReviewOutput] = useState<string | null>(null);
+  const mergeReviewProgress = useAiProgress();
 
   const [branchQuery, setBranchQuery] = useState("");
   const [sidebarWidth, setSidebarWidth] = usePersistedSize(
@@ -461,6 +465,7 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeAction, setNoticeAction] = useState<{
     label: string;
+    kind?: "pr" | "merge";
     onClick: () => void;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1248,6 +1253,8 @@ export function App() {
       setRepo(info);
       setSelectedConflict(null);
       setMergeData(null);
+      setResolvedConflictFiles([]);
+      setMergeReviewOutput(null);
       setActiveTab("log");
       bumpRefresh();
       setNotice(t("notice.mergeCompleted"));
@@ -1267,6 +1274,8 @@ export function App() {
       setRepo(info);
       setSelectedConflict(null);
       setMergeData(null);
+      setResolvedConflictFiles([]);
+      setMergeReviewOutput(null);
       setActiveTab("log");
       bumpRefresh();
       setNotice(t("notice.mergeAborted"));
@@ -1275,27 +1284,92 @@ export function App() {
     }
   };
 
+  const handleAiReviewMerge = async () => {
+    if (!repo || reviewingMergeAi) return;
+    const cfg = loadAiConfig();
+    if (!isAiConfigured(cfg)) {
+      openGlobalAiSettings(t("ai.setupGuide"));
+      return;
+    }
+    setReviewingMergeAi(true);
+    setMergeReviewOutput("");
+    const progressChannel = mergeReviewProgress.start();
+    try {
+      const enabledSkills = supportsSkills(cfg) ? loadEnabledSkillPaths(cfg) : [];
+      const report = await invoke<string>("ai_review_changes_cmd", {
+        repoPath: repo.path,
+        files: resolvedConflictFiles,
+        skillPaths: enabledSkills,
+        config: cfg,
+        progress: progressChannel,
+      });
+      setMergeReviewOutput(report);
+    } catch (e) {
+      setMergeReviewOutput(null);
+      setError(String(e));
+    } finally {
+      mergeReviewProgress.stop();
+      setReviewingMergeAi(false);
+    }
+  };
+
   const handleSaveConflict = async (content: string, stage: boolean) => {
     if (!repo || !selectedConflict) return;
+    const savedPath = selectedConflict;
+    const fileName = savedPath.split("/").pop() ?? savedPath;
     await invoke("save_resolved_file", {
       repoPath: repo.path,
-      filePath: selectedConflict,
+      filePath: savedPath,
       content,
       stage,
     });
+    setResolvedConflictFiles((prev) => (prev.includes(savedPath) ? prev : [...prev, savedPath]));
     const info = await invoke<RepoInfo>("refresh_repo", { repoPath: repo.path });
     setRepo(info);
     bumpRefresh();
 
     if (info.conflicts.length > 0) {
-      const stillExists = info.conflicts.some((c) => c.path === selectedConflict);
+      const stillExists = info.conflicts.some((c) => c.path === savedPath);
+      setNoticeAction(null);
       if (!stillExists) {
         await selectConflictFile(info.path, info.conflicts[0].path);
+        setNotice(
+          t("notice.conflictFileResolved", {
+            file: fileName,
+            remaining: info.conflicts.length,
+          })
+        );
+      } else {
+        setNotice(t("merge.msgSaved"));
       }
     } else {
       setSelectedConflict(null);
       setMergeData(null);
+      setActiveTab("commit");
       setNotice(t("notice.allConflictsResolved"));
+      if (info.isMerging) {
+        setNoticeAction({
+          label: t("sidebar.completeMerge"),
+          kind: "merge",
+          onClick: () => {
+            setNotice(null);
+            setNoticeAction(null);
+            void handleCompleteMerge();
+          },
+        });
+      } else if (info.isRebasing) {
+        setNoticeAction({
+          label: t("sidebar.continueRebase"),
+          kind: "merge",
+          onClick: () => {
+            setNotice(null);
+            setNoticeAction(null);
+            void handleContinueRebase();
+          },
+        });
+      } else {
+        setNoticeAction(null);
+      }
     }
   };
 
@@ -1747,7 +1821,11 @@ export function App() {
                       noticeAction.onClick();
                     }}
                   >
-                    <GitPullRequest size={12} />
+                    {noticeAction.kind === "merge" ? (
+                      <GitMerge size={12} />
+                    ) : (
+                      <GitPullRequest size={12} />
+                    )}
                     <span>{noticeAction.label}</span>
                   </button>
                 )}
@@ -2108,6 +2186,68 @@ export function App() {
                 )}
               </div>
             </div>
+
+            {(repo.isMerging || repo.isRebasing) && repo.conflicts.length === 0 && (
+              <div className="merge-resolved-banner">
+                <div className="merge-resolved-banner-info">
+                  <CheckCircle2 size={16} className="merge-resolved-banner-icon" />
+                  <div className="merge-resolved-banner-text">
+                    <strong>{t("merge.resolvedBannerTitle")}</strong>
+                    <span>
+                      {repo.isMerging
+                        ? t("merge.resolvedBannerDescMerge")
+                        : t("merge.resolvedBannerDescRebase")}
+                    </span>
+                  </div>
+                </div>
+                <div className="merge-resolved-banner-actions">
+                  <button
+                    className="btn btn-sm btn-ai"
+                    disabled={reviewingMergeAi}
+                    onClick={() => void handleAiReviewMerge()}
+                  >
+                    {reviewingMergeAi ? (
+                      <RefreshCw size={12} className="spin" />
+                    ) : (
+                      <Sparkles size={12} />
+                    )}
+                    <span>
+                      {reviewingMergeAi ? t("merge.aiReviewing") : t("merge.aiReviewBtn")}
+                    </span>
+                  </button>
+                  {repo.isMerging ? (
+                    <button
+                      className="btn btn-sm btn-success"
+                      disabled={completingMerge}
+                      onClick={() => void handleCompleteMerge()}
+                    >
+                      <GitMerge size={12} />
+                      <span>
+                        {completingMerge ? t("sidebar.committing") : t("sidebar.completeMerge")}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-sm btn-success"
+                      disabled={completingMerge}
+                      onClick={() => void handleContinueRebase()}
+                    >
+                      <GitMerge size={12} />
+                      <span>{t("sidebar.continueRebase")}</span>
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-sm btn-danger"
+                    onClick={() =>
+                      void (repo.isMerging ? handleAbortMerge() : handleAbortRebase())
+                    }
+                  >
+                    <XCircle size={12} />
+                    <span>{t("sidebar.abort")}</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="tab-body">
               {activeTab === "log" && (
@@ -2513,6 +2653,17 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {mergeReviewOutput !== null && (
+        <AiOutputModal
+          title={t("merge.aiReviewTitle")}
+          content={mergeReviewOutput}
+          loading={reviewingMergeAi}
+          progress={mergeReviewProgress.progress}
+          loadingLabel={t("merge.aiReviewing")}
+          onClose={() => setMergeReviewOutput(null)}
+        />
       )}
 
       {prOutput !== null && (

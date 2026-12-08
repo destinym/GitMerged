@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { EditorState, RangeSetBuilder, StateField } from "@codemirror/state";
+import { EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -274,14 +274,29 @@ function buildDecorations(
   return builder.finish();
 }
 
+const EMPTY_INLINE: InlineHighlight[] = [];
+const EMPTY_SPACERS: LineSpacer[] = [];
+const EMPTY_FOLDS: FoldRange[] = [];
+
+interface DecoPayload {
+  highlights: LineHighlight[];
+  inlineHighlights: InlineHighlight[];
+  spacers: LineSpacer[];
+  foldedRanges: FoldRange[];
+  lineHeightPx: number;
+  blameMap?: Map<number, BlameLine> | null;
+}
+
+const setDecoPayloadEffect = StateEffect.define<DecoPayload>();
+
 export function CodePane({
   value,
   filePath,
   readOnly = false,
   highlights,
-  inlineHighlights = [],
-  spacers = [],
-  foldedRanges = [],
+  inlineHighlights = EMPTY_INLINE,
+  spacers = EMPTY_SPACERS,
+  foldedRanges = EMPTY_FOLDS,
   onUnfoldRange,
   blameMap,
   wordWrap = false,
@@ -297,10 +312,14 @@ export function CodePane({
   const lastFilePathRef = useRef<string>(filePath);
   const savedScrollTopRef = useRef<number>(0);
   const isSyncingScroll = useRef(false);
+  const syncRafRef = useRef<number | null>(null);
+  const lastReportedScrollTopRef = useRef<number | null>(null);
+  const valueRef = useRef(value);
   const onChangeRef = useRef(onChange);
   const onScrollRef = useRef(onScroll);
   const onScrollMetricsRef = useRef(onScrollMetrics);
   const onUnfoldRef = useRef(onUnfoldRange);
+  valueRef.current = value;
   onChangeRef.current = onChange;
   onScrollRef.current = onScroll;
   onScrollMetricsRef.current = onScrollMetrics;
@@ -308,33 +327,58 @@ export function CodePane({
 
   const lineHeightPx = lineHeightForFont(fontSize);
 
+  const decoPayloadRef = useRef<DecoPayload>({
+    highlights,
+    inlineHighlights,
+    spacers,
+    foldedRanges,
+    lineHeightPx,
+    blameMap,
+  });
+  decoPayloadRef.current = {
+    highlights,
+    inlineHighlights,
+    spacers,
+    foldedRanges,
+    lineHeightPx,
+    blameMap,
+  };
+
   useEffect(() => {
     const parent = containerRef.current;
     if (!parent) return;
 
     const decoField = StateField.define({
       create(state) {
+        const p = decoPayloadRef.current;
         return buildDecorations(
           state.doc,
-          highlights,
-          inlineHighlights,
-          spacers,
-          foldedRanges,
-          lineHeightPx,
-          blameMap,
+          p.highlights,
+          p.inlineHighlights,
+          p.spacers,
+          p.foldedRanges,
+          p.lineHeightPx,
+          p.blameMap,
           (id) => onUnfoldRef.current?.(id)
         );
       },
       update(deco, tr) {
-        if (tr.docChanged) {
+        let nextPayload: DecoPayload | null = null;
+        for (const e of tr.effects) {
+          if (e.is(setDecoPayloadEffect)) {
+            nextPayload = e.value;
+          }
+        }
+        if (nextPayload || tr.docChanged) {
+          const p = nextPayload ?? decoPayloadRef.current;
           return buildDecorations(
             tr.newDoc,
-            highlights,
-            inlineHighlights,
-            spacers,
-            foldedRanges,
-            lineHeightPx,
-            blameMap,
+            p.highlights,
+            p.inlineHighlights,
+            p.spacers,
+            p.foldedRanges,
+            p.lineHeightPx,
+            p.blameMap,
             (id) => onUnfoldRef.current?.(id)
           );
         }
@@ -374,13 +418,15 @@ export function CodePane({
       decoField,
       EditorView.domEventHandlers({
         scroll: (_e, view) => {
+          const top = view.scrollDOM.scrollTop;
           onScrollMetricsRef.current?.({
-            scrollTop: view.scrollDOM.scrollTop,
+            scrollTop: top,
             scrollHeight: view.scrollDOM.scrollHeight,
             clientHeight: view.scrollDOM.clientHeight,
           });
           if (isSyncingScroll.current) return;
-          onScrollRef.current?.(view.scrollDOM.scrollTop);
+          lastReportedScrollTopRef.current = top;
+          onScrollRef.current?.(top);
         },
       }),
     ];
@@ -399,7 +445,7 @@ export function CodePane({
       );
     }
 
-    const state = EditorState.create({ doc: value, extensions });
+    const state = EditorState.create({ doc: valueRef.current, extensions });
     const view = new EditorView({ state, parent });
     viewRef.current = view;
 
@@ -408,8 +454,10 @@ export function CodePane({
     if (sameFile && savedScrollTopRef.current > 0) {
       isSyncingScroll.current = true;
       view.scrollDOM.scrollTop = savedScrollTopRef.current;
-      requestAnimationFrame(() => {
+      if (syncRafRef.current !== null) cancelAnimationFrame(syncRafRef.current);
+      syncRafRef.current = requestAnimationFrame(() => {
         isSyncingScroll.current = false;
+        syncRafRef.current = null;
       });
     } else {
       savedScrollTopRef.current = 0;
@@ -426,22 +474,31 @@ export function CodePane({
     });
 
     return () => {
+      if (syncRafRef.current !== null) {
+        cancelAnimationFrame(syncRafRef.current);
+        syncRafRef.current = null;
+      }
+      isSyncingScroll.current = false;
       savedScrollTopRef.current = view.scrollDOM.scrollTop;
       view.destroy();
       viewRef.current = null;
     };
-  }, [
-    filePath,
-    readOnly,
-    highlights,
-    inlineHighlights,
-    spacers,
-    foldedRanges,
-    blameMap,
-    wordWrap,
-    fontSize,
-    lineHeightPx,
-  ]);
+  }, [filePath, readOnly, wordWrap, fontSize, lineHeightPx]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: setDecoPayloadEffect.of({
+        highlights,
+        inlineHighlights,
+        spacers,
+        foldedRanges,
+        lineHeightPx,
+        blameMap,
+      }),
+    });
+  }, [highlights, inlineHighlights, spacers, foldedRanges, blameMap, lineHeightPx]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -457,11 +514,23 @@ export function CodePane({
   useEffect(() => {
     const view = viewRef.current;
     if (!view || scrollTop === undefined) return;
-    if (Math.abs(view.scrollDOM.scrollTop - scrollTop) > 2) {
+    if (
+      lastReportedScrollTopRef.current !== null &&
+      Math.abs(lastReportedScrollTopRef.current - scrollTop) <= 2
+    ) {
+      lastReportedScrollTopRef.current = null;
+      return;
+    }
+    lastReportedScrollTopRef.current = null;
+    const maxTop = Math.max(0, view.scrollDOM.scrollHeight - view.scrollDOM.clientHeight);
+    const targetTop = Math.min(Math.max(0, scrollTop), maxTop);
+    if (Math.abs(view.scrollDOM.scrollTop - targetTop) > 2) {
       isSyncingScroll.current = true;
-      view.scrollDOM.scrollTop = scrollTop;
-      requestAnimationFrame(() => {
+      view.scrollDOM.scrollTop = targetTop;
+      if (syncRafRef.current !== null) cancelAnimationFrame(syncRafRef.current);
+      syncRafRef.current = requestAnimationFrame(() => {
         isSyncingScroll.current = false;
+        syncRafRef.current = null;
       });
     }
   }, [scrollTop]);
