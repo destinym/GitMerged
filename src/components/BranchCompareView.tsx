@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   GitCompareArrows,
@@ -65,10 +65,12 @@ export function BranchCompareView({
   const [historyFile, setHistoryFile] = useState<string | null>(null);
   const [generatingPr, setGeneratingPr] = useState(false);
   const [prOutput, setPrOutput] = useState<string | null>(null);
+  const [prError, setPrError] = useState<string | null>(null);
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [aiConfig, setAiConfig] = useState(loadAiConfig);
   const canUseSkills = supportsSkills(aiConfig);
   const aiProgress = useAiProgress();
+  const prGenSeqRef = useRef(0);
 
   useEffect(() => {
     const sync = () => setAiConfig(loadAiConfig());
@@ -87,9 +89,11 @@ export function BranchCompareView({
       }
       return;
     }
+    const seq = ++prGenSeqRef.current;
     setError(null);
+    setPrError(null);
     setGeneratingPr(true);
-    setPrOutput("");
+    setPrOutput((prev) => prev ?? "");
     const progressChannel = aiProgress.start();
     try {
       const prTpl = loadPrTemplate().trim();
@@ -107,13 +111,18 @@ export function BranchCompareView({
         config: cfg,
         progress: progressChannel,
       });
-      setPrOutput(md);
+      if (prGenSeqRef.current === seq) {
+        setPrOutput(md);
+      }
     } catch (e) {
-      setPrOutput(null);
-      setError(String(e));
+      if (prGenSeqRef.current === seq) {
+        setPrError(String(e));
+      }
     } finally {
-      aiProgress.stop();
-      setGeneratingPr(false);
+      if (prGenSeqRef.current === seq) {
+        aiProgress.stop();
+        setGeneratingPr(false);
+      }
     }
   };
 
@@ -392,11 +401,21 @@ export function BranchCompareView({
           title={t("ai.prTitle")}
           content={prOutput}
           loading={generatingPr}
+          error={prError}
+          onRetry={() => void handleGeneratePr()}
           progress={aiProgress.progress}
           loadingLabel={t("ai.prGenerating")}
           onCreatePr={(prTitle, prBody) => void handleOpenCreatePr(prTitle, prBody)}
           skillPrContext={{ repoPath, targetBranch }}
-          onClose={() => setPrOutput(null)}
+          onClose={() => {
+            if (generatingPr) {
+              prGenSeqRef.current += 1;
+              aiProgress.stop();
+              setGeneratingPr(false);
+            }
+            setPrOutput(null);
+            setPrError(null);
+          }}
         />
       )}
 

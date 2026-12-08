@@ -89,13 +89,20 @@ export function SkillRunnerModal({
     };
   }, [repoPath]);
 
+  const handleClose = () => {
+    if (running) {
+      void invoke<number>("cancel_ai_cli_cmd").catch(() => {});
+    }
+    onClose();
+  };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") handleClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, running]);
 
   const activeSkill = skills.find((s) => s.path === selectedPath) ?? null;
 
@@ -175,8 +182,15 @@ export function SkillRunnerModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card modal-lg" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !running) {
+          onClose();
+        }
+      }}
+    >
+      <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div className="modal-title">
             <Zap size={14} className="icon-accent" />
@@ -410,6 +424,8 @@ interface AiOutputModalProps {
   title: string;
   content: string;
   loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   progress?: AiProgressState | null;
   loadingLabel?: string;
   onCreatePr?: (prTitle: string, prBody: string) => void;
@@ -463,6 +479,8 @@ export function AiOutputModal({
   title,
   content,
   loading = false,
+  error = null,
+  onRetry,
   progress = null,
   loadingLabel,
   onCreatePr,
@@ -486,13 +504,20 @@ export function AiOutputModal({
     setSkillPrError(null);
   }, [content]);
 
+  const handleClose = () => {
+    if (loading || submittingSkillPr) {
+      void invoke<number>("cancel_ai_cli_cmd").catch(() => {});
+    }
+    onClose();
+  };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") handleClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, loading, submittingSkillPr]);
 
   const effectiveContent = isPrMode ? draft : content;
 
@@ -548,8 +573,15 @@ export function AiOutputModal({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card modal-lg" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !loading && !submittingSkillPr) {
+          onClose();
+        }
+      }}
+    >
+      <div className="modal-card modal-lg" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div className="modal-title">
             <Sparkles size={14} className="icon-accent" />
@@ -588,7 +620,7 @@ export function AiOutputModal({
                 {copied ? t("ai.copied") : t("ai.copyMarkdown")}
               </button>
             )}
-            <button className="icon-btn" onClick={onClose}>
+            <button className="icon-btn" onClick={handleClose}>
               <X size={14} />
             </button>
           </div>
@@ -600,6 +632,27 @@ export function AiOutputModal({
                 progress={skillPrProgress.progress}
                 label={t("ai.submittingPrViaSkill")}
               />
+            </div>
+          )}
+          {!loading && error && (
+            <div className="skill-pr-status-banner is-error">
+              <div className="skill-pr-result-header">
+                <span>{error}</span>
+                {onRetry && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={onRetry}
+                  >
+                    <RefreshCw size={12} /> {t("ai.retry")}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {!loading && error && progress && progress.preview.trim().length > 0 && (
+            <div className="skill-pr-status-banner">
+              <AiProgressPanel progress={progress} label={loadingLabel} />
             </div>
           )}
           {skillPrError && (

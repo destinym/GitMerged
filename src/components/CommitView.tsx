@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Archive,
@@ -393,6 +393,8 @@ export function CommitView({
     }
   };
 
+  const reviewSeqRef = useRef(0);
+
   const handleAiReview = async () => {
     if (reviewingAi || disabled) return;
     const freshConfig = loadAiConfig();
@@ -404,6 +406,7 @@ export function CommitView({
     }
     const files = Array.from(checkedPaths);
     if (files.length === 0) return;
+    const seq = ++reviewSeqRef.current;
     setReviewingAi(true);
     setReviewOutput("");
     const progressChannel = reviewProgress.start();
@@ -416,13 +419,19 @@ export function CommitView({
         config: freshConfig,
         progress: progressChannel,
       });
-      setReviewOutput(report);
+      if (reviewSeqRef.current === seq) {
+        setReviewOutput(report);
+      }
     } catch (e) {
-      setReviewOutput(null);
-      onError(String(e));
+      if (reviewSeqRef.current === seq) {
+        setReviewOutput(null);
+        onError(String(e));
+      }
     } finally {
-      reviewProgress.stop();
-      setReviewingAi(false);
+      if (reviewSeqRef.current === seq) {
+        reviewProgress.stop();
+        setReviewingAi(false);
+      }
     }
   };
   const toggleFileViewMode = () => {
@@ -1112,7 +1121,14 @@ export function CommitView({
           loading={reviewingAi}
           progress={reviewProgress.progress}
           loadingLabel={t("ai.reviewing")}
-          onClose={() => setReviewOutput(null)}
+          onClose={() => {
+            if (reviewingAi) {
+              reviewSeqRef.current += 1;
+              reviewProgress.stop();
+              setReviewingAi(false);
+            }
+            setReviewOutput(null);
+          }}
         />
       )}
 

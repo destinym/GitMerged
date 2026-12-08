@@ -21,6 +21,8 @@ import {
   Copy,
   FileDiff,
   ChevronDown,
+  ChevronRight,
+  Folder,
   Check,
   X,
   Plus,
@@ -44,7 +46,7 @@ import type {
 import { MergeWorkspace } from "./components/MergeWorkspace";
 import { GitLogView } from "./components/GitLogView";
 import { BranchCompareView } from "./components/BranchCompareView";
-import { BranchTree } from "./components/BranchTree";
+import { BranchTree, buildBranchTree, type TreeNode as BranchTreeNode } from "./components/BranchTree";
 import { CommitView } from "./components/CommitView";
 import { StashTagsPanel } from "./components/StashTagsPanel";
 import { WorktreesPanel } from "./components/WorktreesPanel";
@@ -265,6 +267,7 @@ export function App() {
   const [resolvedConflictFiles, setResolvedConflictFiles] = useState<string[]>([]);
   const [reviewingMergeAi, setReviewingMergeAi] = useState(false);
   const [mergeReviewOutput, setMergeReviewOutput] = useState<string | null>(null);
+  const [mergeReviewError, setMergeReviewError] = useState<string | null>(null);
   const mergeReviewProgress = useAiProgress();
 
   const [branchQuery, setBranchQuery] = useState("");
@@ -335,8 +338,12 @@ export function App() {
   const [autoFetchMenuOpen, setAutoFetchMenuOpen] = useState(false);
   const [prMenuOpen, setPrMenuOpen] = useState(false);
   const [prTargetBranch, setPrTargetBranch] = useState("");
+  const [prTargetPickerOpen, setPrTargetPickerOpen] = useState(false);
+  const [prBranchQuery, setPrBranchQuery] = useState("");
+  const [prOpenFolders, setPrOpenFolders] = useState<Set<string>>(() => new Set());
   const [generatingPr, setGeneratingPr] = useState(false);
   const [prOutput, setPrOutput] = useState<string | null>(null);
+  const [prError, setPrError] = useState<string | null>(null);
   const [prOutputTarget, setPrOutputTarget] = useState<string>("");
   const prAiProgress = useAiProgress();
   const [skillModalOpen, setSkillModalOpen] = useState(false);
@@ -472,6 +479,110 @@ export function App() {
 
   // Sync default PR target branch when repo or current branch changes
   const prTargetCandidates = getPrTargetBranches(repo);
+  const filteredPrTargetCandidates = (() => {
+    const q = prBranchQuery.trim().toLowerCase();
+    if (!q) return prTargetCandidates;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return prTargetCandidates.filter((b) => {
+      const lower = b.toLowerCase();
+      return tokens.every((tok) => lower.includes(tok));
+    });
+  })();
+  const prBranchTree = (() => {
+    const branchMap = new Map((repo?.branches ?? []).map((b) => [b.name, b]));
+    const entries: BranchEntry[] = filteredPrTargetCandidates.map(
+      (name) =>
+        branchMap.get(name) ?? {
+          name,
+          isRemote: name.includes("/"),
+          isCurrent: false,
+          commitHash: "",
+          commitDate: "",
+          subject: "",
+          upstream: null,
+          aheadCount: 0,
+          behindCount: 0,
+        }
+    );
+    return buildBranchTree(entries, "pr-target");
+  })();
+  useEffect(() => {
+    if (!prMenuOpen) {
+      setPrTargetPickerOpen(false);
+      setPrBranchQuery("");
+    }
+  }, [prMenuOpen]);
+  const renderPrBranchTreeNodes = (nodes: BranchTreeNode[], depth: number): React.ReactNode =>
+    nodes.map((node) => {
+      if (node.type === "folder") {
+        const isTopLevelDefaultOpen = depth === 0 && nodes.length <= 2 && !prOpenFolders.has(`__closed:${node.key}`);
+        const isOpen =
+          Boolean(prBranchQuery.trim()) ||
+          prOpenFolders.has(node.key) ||
+          isTopLevelDefaultOpen;
+        return (
+          <div key={node.key}>
+            <button
+              type="button"
+              className="log-branch-item log-branch-folder"
+              style={{ paddingLeft: `${8 + depth * 14}px` }}
+              onClick={() => {
+                if (isTopLevelDefaultOpen && !prOpenFolders.has(node.key)) {
+                  setPrOpenFolders((prev) => {
+                    const next = new Set(prev);
+                    next.add(`__closed:${node.key}`);
+                    return next;
+                  });
+                } else {
+                  setPrOpenFolders((prev) => {
+                    const next = new Set(prev);
+                    next.delete(`__closed:${node.key}`);
+                    if (next.has(node.key)) next.delete(node.key);
+                    else next.add(node.key);
+                    return next;
+                  });
+                }
+              }}
+            >
+              <span className="log-branch-chevron">
+                {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+              </span>
+              {isOpen ? (
+                <FolderOpen size={12} className="icon-folder" />
+              ) : (
+                <Folder size={12} className="icon-folder" />
+              )}
+              <span className="log-branch-item-name" title={node.name}>
+                {node.name}
+              </span>
+              <span className="log-branch-item-meta">{node.branchCount}</span>
+            </button>
+            {isOpen && renderPrBranchTreeNodes(node.children, depth + 1)}
+          </div>
+        );
+      }
+      const b = node.branch;
+      const isSelected = prTargetBranch === b.name;
+      return (
+        <button
+          key={b.name}
+          type="button"
+          className={`log-branch-item ${isSelected ? "is-active" : ""}`}
+          style={{ paddingLeft: `${8 + depth * 14}px` }}
+          onClick={() => {
+            setPrTargetBranch(b.name);
+            setPrTargetPickerOpen(false);
+            setPrBranchQuery("");
+          }}
+          title={b.name}
+        >
+          <span className="log-branch-chevron" />
+          <GitBranch size={12} className={isSelected ? "icon-accent" : "muted-icon"} />
+          <span className="log-branch-item-name">{node.name}</span>
+          {isSelected && <Check size={12} className="icon-accent" />}
+        </button>
+      );
+    });
   useEffect(() => {
     if (!repo) {
       setPrTargetBranch("");
@@ -1171,6 +1282,9 @@ export function App() {
     }
   };
 
+  const prGenSeqRef = useRef(0);
+  const mergeReviewSeqRef = useRef(0);
+
   const handleQuickGeneratePr = async (targetBranch: string) => {
     if (!repo || !targetBranch || generatingPr) return;
     setPrMenuOpen(false);
@@ -1179,10 +1293,12 @@ export function App() {
       openGlobalAiSettings(t("ai.setupGuide"));
       return;
     }
+    const seq = ++prGenSeqRef.current;
     setError(null);
+    setPrError(null);
     setGeneratingPr(true);
     setPrOutputTarget(targetBranch);
-    setPrOutput("");
+    setPrOutput((prev) => prev ?? "");
     const progressChannel = prAiProgress.start();
     try {
       const prTpl = loadPrTemplate().trim();
@@ -1201,13 +1317,18 @@ export function App() {
         config: cfg,
         progress: progressChannel,
       });
-      setPrOutput(md);
+      if (prGenSeqRef.current === seq) {
+        setPrOutput(md);
+      }
     } catch (e) {
-      setPrOutput(null);
-      setError(String(e));
+      if (prGenSeqRef.current === seq) {
+        setPrError(String(e));
+      }
     } finally {
-      prAiProgress.stop();
-      setGeneratingPr(false);
+      if (prGenSeqRef.current === seq) {
+        prAiProgress.stop();
+        setGeneratingPr(false);
+      }
     }
   };
 
@@ -1291,8 +1412,10 @@ export function App() {
       openGlobalAiSettings(t("ai.setupGuide"));
       return;
     }
+    const seq = ++mergeReviewSeqRef.current;
     setReviewingMergeAi(true);
-    setMergeReviewOutput("");
+    setMergeReviewError(null);
+    setMergeReviewOutput((prev) => prev ?? "");
     const progressChannel = mergeReviewProgress.start();
     try {
       const enabledSkills = supportsSkills(cfg) ? loadEnabledSkillPaths(cfg) : [];
@@ -1303,13 +1426,18 @@ export function App() {
         config: cfg,
         progress: progressChannel,
       });
-      setMergeReviewOutput(report);
+      if (mergeReviewSeqRef.current === seq) {
+        setMergeReviewOutput(report);
+      }
     } catch (e) {
-      setMergeReviewOutput(null);
-      setError(String(e));
+      if (mergeReviewSeqRef.current === seq) {
+        setMergeReviewError(String(e));
+      }
     } finally {
-      mergeReviewProgress.stop();
-      setReviewingMergeAi(false);
+      if (mergeReviewSeqRef.current === seq) {
+        mergeReviewProgress.stop();
+        setReviewingMergeAi(false);
+      }
     }
   };
 
@@ -1978,22 +2106,68 @@ export function App() {
                       {t("pr.menuHeader", { source: repo.branch })}
                     </div>
                     <div className="pr-target-row">
-                      <label className="pr-target-label" htmlFor="pr-target-select">
-                        {t("pr.targetBranch")}
-                      </label>
-                      <select
-                        id="pr-target-select"
-                        className="pr-target-select"
-                        value={prTargetBranch}
-                        onChange={(e) => setPrTargetBranch(e.target.value)}
+                      <span className="pr-target-label">{t("pr.targetBranch")}</span>
+                      <button
+                        type="button"
+                        className={`pr-target-trigger ${prTargetPickerOpen ? "is-open" : ""}`}
+                        onClick={() => {
+                          setPrTargetPickerOpen((v) => !v);
+                          setPrBranchQuery("");
+                        }}
+                        title={prTargetBranch}
                       >
-                        {prTargetCandidates.map((b) => (
-                          <option key={b} value={b}>
-                            {b}
-                          </option>
-                        ))}
-                      </select>
+                        <GitBranch size={12} className="muted-icon" />
+                        <span className="pr-target-value">{prTargetBranch}</span>
+                        <ChevronDown size={11} className="muted-icon" />
+                      </button>
                     </div>
+                    {prTargetPickerOpen && (
+                      <div className="pr-branch-picker">
+                        <div className="pr-branch-search-wrap">
+                          <Search size={12} className="pr-branch-search-icon" />
+                          <input
+                            type="text"
+                            className="pr-branch-search-input"
+                            placeholder={t("log.branchSearchPlaceholder")}
+                            value={prBranchQuery}
+                            autoFocus
+                            onChange={(e) => setPrBranchQuery(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                const picked = filteredPrTargetCandidates[0];
+                                if (picked) {
+                                  setPrTargetBranch(picked);
+                                  setPrTargetPickerOpen(false);
+                                  setPrBranchQuery("");
+                                }
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setPrTargetPickerOpen(false);
+                                setPrBranchQuery("");
+                              }
+                            }}
+                          />
+                          {prBranchQuery && (
+                            <button
+                              type="button"
+                              className="pr-branch-search-clear"
+                              onClick={() => setPrBranchQuery("")}
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                        <div className="pr-branch-list">
+                          {filteredPrTargetCandidates.length === 0 ? (
+                            <div className="pr-branch-empty">{t("log.noBranchMatch")}</div>
+                          ) : (
+                            renderPrBranchTreeNodes(prBranchTree, 0)
+                          )}
+                        </div>
+                      </div>
+                    )}
                     <div className="context-menu-sep" />
                     <button
                       className="context-menu-item primary"
@@ -2313,6 +2487,7 @@ export function App() {
 
               {activeTab === "merge" && mergeData && (
                 <MergeWorkspace
+                  repoPath={repo?.path}
                   data={mergeData}
                   onSave={handleSaveConflict}
                   onOpenAiSettings={openGlobalAiSettings}
@@ -2660,9 +2835,19 @@ export function App() {
           title={t("merge.aiReviewTitle")}
           content={mergeReviewOutput}
           loading={reviewingMergeAi}
+          error={mergeReviewError}
+          onRetry={() => void handleAiReviewMerge()}
           progress={mergeReviewProgress.progress}
           loadingLabel={t("merge.aiReviewing")}
-          onClose={() => setMergeReviewOutput(null)}
+          onClose={() => {
+            if (reviewingMergeAi) {
+              mergeReviewSeqRef.current += 1;
+              mergeReviewProgress.stop();
+              setReviewingMergeAi(false);
+            }
+            setMergeReviewOutput(null);
+            setMergeReviewError(null);
+          }}
         />
       )}
 
@@ -2671,6 +2856,8 @@ export function App() {
           title={t("ai.prTitle")}
           content={prOutput}
           loading={generatingPr}
+          error={prError}
+          onRetry={prOutputTarget ? () => void handleQuickGeneratePr(prOutputTarget) : undefined}
           progress={prAiProgress.progress}
           loadingLabel={t("ai.prGenerating")}
           onCreatePr={(prTitle, prBody) =>
@@ -2681,7 +2868,15 @@ export function App() {
               ? { repoPath: repo.path, targetBranch: prOutputTarget }
               : null
           }
-          onClose={() => setPrOutput(null)}
+          onClose={() => {
+            if (generatingPr) {
+              prGenSeqRef.current += 1;
+              prAiProgress.stop();
+              setGeneratingPr(false);
+            }
+            setPrOutput(null);
+            setPrError(null);
+          }}
         />
       )}
 

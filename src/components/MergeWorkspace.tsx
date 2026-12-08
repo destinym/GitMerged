@@ -16,8 +16,16 @@ import {
   Eye,
   AlertTriangle,
   CheckCircle2,
+  Search,
 } from "lucide-react";
-import type { AiConflictResolution, HunkChoice, MergeHunk, ThreeWayMergeData } from "../types";
+import type {
+  AiBatchConflictItem,
+  AiConflictHunkInput,
+  AiConflictResolution,
+  HunkChoice,
+  MergeHunk,
+  ThreeWayMergeData,
+} from "../types";
 import {
   CodePane,
   lineHeightForFont,
@@ -31,6 +39,7 @@ import { isAiConfigured, loadAiConfig } from "./AiSettingsModal";
 import { useI18n } from "../i18n";
 
 interface MergeWorkspaceProps {
+  repoPath?: string;
   data: ThreeWayMergeData;
   onSave?: (content: string, stage: boolean) => Promise<void>;
   onOpenAiSettings?: (notice?: string) => void;
@@ -181,7 +190,44 @@ interface PendingConfirm {
   onConfirm: () => void;
 }
 
-export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspaceProps) {
+function extractFileHeader(text: string, maxLines = 40, maxChars = 2400): string {
+  if (!text) return "";
+  const lines = text.split("\n").slice(0, maxLines);
+  const joined = lines.join("\n");
+  return joined.length > maxChars ? joined.slice(0, maxChars) : joined;
+}
+
+function buildConflictHunkInput(
+  hunk: MergeHunk,
+  resultLines: string[],
+  resultRanges: Map<number, ResultRange>,
+  windowLines: number
+): AiConflictHunkInput {
+  const range = resultRanges.get(hunk.id);
+  let contextBefore = "";
+  let contextAfter = "";
+  let startLine = hunk.oursStart + 1;
+
+  if (range) {
+    const beforeStart = Math.max(0, range.start - windowLines);
+    const afterEnd = Math.min(resultLines.length, range.endRaw + windowLines);
+    contextBefore = resultLines.slice(beforeStart, range.start).join("\n");
+    contextAfter = resultLines.slice(range.endRaw, afterEnd).join("\n");
+    startLine = range.start + 1;
+  }
+
+  return {
+    id: hunk.id,
+    baseText: hunk.baseText,
+    oursText: hunk.oursText,
+    theirsText: hunk.theirsText,
+    contextBefore,
+    contextAfter,
+    startLine,
+  };
+}
+
+export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: MergeWorkspaceProps) {
   const { t } = useI18n();
   const [choices, setChoices] = useState<Record<number, HunkChoice>>({});
   const [aiTexts, setAiTexts] = useState<Record<number, string>>({});
@@ -190,6 +236,8 @@ export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspac
   const [aiBatchProgress, setAiBatchProgress] = useState<{ current: number; total: number } | null>(
     null
   );
+  const [deepMode, setDeepMode] = useState(false);
+  const [refinePrompt, setRefinePrompt] = useState("");
   const [manualText, setManualText] = useState<string | null>(null);
   const [activeHunkId, setActiveHunkId] = useState<number | null>(null);
   const [jumpToken, setJumpToken] = useState(0);
@@ -211,6 +259,7 @@ export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspac
     setAiTexts({});
     setAiExplanations({});
     setAiBatchProgress(null);
+    setRefinePrompt("");
     setManualText(null);
     setActiveHunkId(firstTarget?.id ?? null);
     setJumpToken(firstTarget ? 1 : 0);
@@ -285,7 +334,7 @@ export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspac
     });
   };
 
-  const handleAiResolveHunk = async (hunk: MergeHunk) => {
+  const handleAiResolveHunk = async (hunk: MergeHunk, customInstruction?: string) => {
     if (aiResolvingId !== null || aiBatchProgress !== null) return;
     const cfg = loadAiConfig();
     if (!isAiConfigured(cfg)) {
@@ -296,16 +345,24 @@ export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspac
       }
       return;
     }
+    const instruction = (customInstruction ?? refinePrompt).trim();
+    const prevCode = aiTexts[hunk.id] ?? null;
     guardManualEdit(async () => {
       setAiResolvingId(hunk.id);
       setStatusMsg(t("ai.resolvingConflict"));
       const progressChannel = aiProgress.start();
       try {
+        const resultLines = computedText.length === 0 ? [] : computedText.split("\n");
+        const fileHeader = extractFileHeader(computedText);
+        const hunkInput = buildConflictHunkInput(hunk, resultLines, resultRanges, 45);
         const res = await invoke<AiConflictResolution>("ai_resolve_conflict_cmd", {
+          repoPath: repoPath ?? null,
           filePath: data.filePath,
-          baseText: hunk.baseText,
-          oursText: hunk.oursText,
-          theirsText: hunk.theirsText,
+          fileHeader: fileHeader || null,
+          hunk: hunkInput,
+          userInstruction: instruction || null,
+          previousAiCode: instruction ? prevCode : null,
+          deepMode,
           config: cfg,
           progress: progressChannel,
         });
@@ -315,6 +372,9 @@ export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspac
           setAiExplanations((prev) => ({ ...prev, [hunk.id]: res.explanation }));
         }
         setChoices((prev) => ({ ...prev, [hunk.id]: "ours" }));
+        if (instruction) {
+          setRefinePrompt("");
+        }
         setStatusMsg(t("ai.conflictResolved"));
       } catch (e) {
         setStatusMsg(String(e));
@@ -342,44 +402,68 @@ export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspac
       return;
     }
 
+    const instruction = refinePrompt.trim();
     guardManualEdit(async () => {
-      let resolved = 0;
-      for (let i = 0; i < targets.length; i++) {
-        const hunk = targets[i];
-        setActiveHunkId(hunk.id);
-        setJumpToken((n) => n + 1);
-        setAiResolvingId(hunk.id);
-        setAiBatchProgress({ current: i + 1, total: targets.length });
-        setStatusMsg(t("merge.aiResolvingBatch", { current: i + 1, total: targets.length }));
-        const progressChannel = aiProgress.start();
-        try {
-          const res = await invoke<AiConflictResolution>("ai_resolve_conflict_cmd", {
-            filePath: data.filePath,
-            baseText: hunk.baseText,
-            oursText: hunk.oursText,
-            theirsText: hunk.theirsText,
-            config: cfg,
-            progress: progressChannel,
-          });
-          setManualText(null);
-          setAiTexts((prev) => ({ ...prev, [hunk.id]: res.resolvedCode }));
-          if (res.explanation) {
-            setAiExplanations((prev) => ({ ...prev, [hunk.id]: res.explanation }));
+      const firstTarget = targets[0];
+      setActiveHunkId(firstTarget.id);
+      setJumpToken((n) => n + 1);
+      setAiResolvingId(firstTarget.id);
+      setAiBatchProgress({ current: 1, total: targets.length });
+      setStatusMsg(t("merge.aiResolvingBatch", { total: targets.length }));
+      const progressChannel = aiProgress.start();
+      try {
+        const resultLines = computedText.length === 0 ? [] : computedText.split("\n");
+        const fileHeader = extractFileHeader(computedText);
+        const windowLines = targets.length > 4 ? 25 : 35;
+        const hunkInputs = targets.map((h) =>
+          buildConflictHunkInput(h, resultLines, resultRanges, windowLines)
+        );
+        const items = await invoke<AiBatchConflictItem[]>("ai_resolve_conflicts_batch_cmd", {
+          repoPath: repoPath ?? null,
+          filePath: data.filePath,
+          fileHeader: fileHeader || null,
+          hunks: hunkInputs,
+          userInstruction: instruction || null,
+          deepMode,
+          config: cfg,
+          progress: progressChannel,
+        });
+        setManualText(null);
+        setAiTexts((prev) => {
+          const next = { ...prev };
+          for (const item of items) {
+            next[item.id] = item.resolvedCode;
           }
-          setChoices((prev) => ({ ...prev, [hunk.id]: "ours" }));
-          resolved++;
-        } catch (e) {
-          setStatusMsg(String(e));
-          aiProgress.stop();
-          break;
-        } finally {
-          aiProgress.stop();
+          return next;
+        });
+        setAiExplanations((prev) => {
+          const next = { ...prev };
+          for (const item of items) {
+            if (item.explanation) {
+              next[item.id] = item.explanation;
+            }
+          }
+          return next;
+        });
+        setChoices((prev) => {
+          const next = { ...prev };
+          for (const item of items) {
+            next[item.id] = "ours";
+          }
+          return next;
+        });
+        if (items.length > 0) {
+          if (instruction) {
+            setRefinePrompt("");
+          }
+          setStatusMsg(t("merge.aiResolvedBatch", { count: items.length }));
         }
-      }
-      setAiResolvingId(null);
-      setAiBatchProgress(null);
-      if (resolved > 0) {
-        setStatusMsg(t("merge.aiResolvedBatch", { count: resolved }));
+      } catch (e) {
+        setStatusMsg(String(e));
+      } finally {
+        aiProgress.stop();
+        setAiResolvingId(null);
+        setAiBatchProgress(null);
       }
     });
   };
@@ -789,8 +873,20 @@ export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspac
                 <Sparkles size={13} />
               )}
               {aiBatchProgress
-                ? `${aiBatchProgress.current}/${aiBatchProgress.total}`
+                ? t("merge.aiResolvingBatch", { total: aiBatchProgress.total })
                 : t("merge.aiResolveAll", { count: unresolvedConflictCount })}
+            </button>
+          )}
+
+          {repoPath && (
+            <button
+              className={`btn btn-deep-toggle ${deepMode ? "is-active" : ""}`}
+              onClick={() => setDeepMode((v) => !v)}
+              title={t("merge.aiDeepModeHint")}
+              disabled={aiResolvingId !== null || aiBatchProgress !== null}
+            >
+              <Search size={13} />
+              {t("merge.aiDeepMode")}
             </button>
           )}
 
@@ -910,6 +1006,34 @@ export function MergeWorkspace({ data, onSave, onOpenAiSettings }: MergeWorkspac
               >
                 <RotateCcw size={12} /> {t("merge.undoChoice")}
               </button>
+            )}
+            {(activeHunk.kind === "conflict" || activeHunk.id in aiTexts) && (
+              <div className="merge-ai-refine">
+                <input
+                  type="text"
+                  className="merge-ai-refine-input"
+                  value={refinePrompt}
+                  onChange={(e) => setRefinePrompt(e.target.value)}
+                  placeholder={t("merge.aiRefinePlaceholder")}
+                  disabled={aiResolvingId !== null || aiBatchProgress !== null}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && refinePrompt.trim()) {
+                      e.preventDefault();
+                      void handleAiResolveHunk(activeHunk, refinePrompt);
+                    }
+                  }}
+                />
+                {refinePrompt.trim().length > 0 && (
+                  <button
+                    className="btn btn-sm btn-ai"
+                    disabled={aiResolvingId !== null || aiBatchProgress !== null}
+                    onClick={() => void handleAiResolveHunk(activeHunk, refinePrompt)}
+                  >
+                    <Sparkles size={12} />
+                    {t("merge.aiRefineBtn")}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </div>

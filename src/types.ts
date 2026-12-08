@@ -111,6 +111,8 @@ export interface WorktreeEntry {
 
 export type AiProvider = "openai" | "anthropic" | "cli";
 
+export type AiReasoningEffort = "none" | "low" | "medium" | "high" | "default";
+
 export interface AiCommitConfig {
   provider: AiProvider;
   baseUrl: string;
@@ -121,6 +123,8 @@ export interface AiCommitConfig {
   customPrompt: string;
   /** Local CLI timeout in seconds (10-1800, default 600). */
   cliTimeoutSecs?: number;
+  /** Reasoning effort for OpenAI-compatible reasoning models (default: "low"). */
+  reasoningEffort?: AiReasoningEffort;
 }
 
 export interface AiProfile {
@@ -158,6 +162,22 @@ export interface SkillPrSubmitResult {
 }
 
 export interface AiConflictResolution {
+  resolvedCode: string;
+  explanation: string;
+}
+
+export interface AiConflictHunkInput {
+  id: number;
+  baseText: string;
+  oursText: string;
+  theirsText: string;
+  contextBefore?: string;
+  contextAfter?: string;
+  startLine?: number;
+}
+
+export interface AiBatchConflictItem {
+  id: number;
   resolvedCode: string;
   explanation: string;
 }

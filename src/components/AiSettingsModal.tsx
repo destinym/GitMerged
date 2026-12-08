@@ -920,6 +920,29 @@ export function AiSettingsModal({
                       }
                     />
                   </label>
+                  {draft.provider === "openai" && (
+                    <label className="modal-field">
+                      <span className="modal-label">{t("ai.reasoningEffort")}</span>
+                      <select
+                        className="modal-input"
+                        value={draft.reasoningEffort ?? "low"}
+                        onChange={(e) => {
+                          setTestResult(null);
+                          setDraft((prev) => ({
+                            ...prev,
+                            reasoningEffort: e.target.value as AiCommitConfig["reasoningEffort"],
+                          }));
+                        }}
+                      >
+                        <option value="low">{t("ai.reasoningEffortLow")}</option>
+                        <option value="none">{t("ai.reasoningEffortNone")}</option>
+                        <option value="medium">{t("ai.reasoningEffortMedium")}</option>
+                        <option value="high">{t("ai.reasoningEffortHigh")}</option>
+                        <option value="default">{t("ai.reasoningEffortDefault")}</option>
+                      </select>
+                      <span className="modal-hint">{t("ai.reasoningEffortHint")}</span>
+                    </label>
+                  )}
                 </>
               )}
 

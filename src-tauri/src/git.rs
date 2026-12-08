@@ -175,6 +175,11 @@ pub struct AiCommitConfig {
     pub custom_prompt: String,
     #[serde(default)]
     pub cli_timeout_secs: Option<u64>,
+    /// Reasoning effort for OpenAI-compatible reasoning models:
+    /// "none" | "minimal" | "low" | "medium" | "high" | "default" (omit param).
+    /// When unset, defaults to "low" (with automatic fallback if rejected by provider).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 pub const DEFAULT_CLI_TIMEOUT_SECS: u64 = 600;
@@ -186,6 +191,14 @@ impl AiCommitConfig {
         self.cli_timeout_secs
             .unwrap_or(DEFAULT_CLI_TIMEOUT_SECS)
             .clamp(MIN_CLI_TIMEOUT_SECS, MAX_CLI_TIMEOUT_SECS)
+    }
+
+    pub fn effective_reasoning_effort(&self) -> Option<&str> {
+        match self.reasoning_effort.as_deref().map(str::trim) {
+            Some("default") => None,
+            Some(v @ ("none" | "minimal" | "low" | "medium" | "high")) => Some(v),
+            _ => Some("low"),
+        }
     }
 }
 
@@ -210,6 +223,29 @@ pub struct SkillEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiConflictResolution {
+    pub resolved_code: String,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiConflictHunkInput {
+    pub id: usize,
+    pub base_text: String,
+    pub ours_text: String,
+    pub theirs_text: String,
+    #[serde(default)]
+    pub context_before: String,
+    #[serde(default)]
+    pub context_after: String,
+    #[serde(default)]
+    pub start_line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiBatchConflictItem {
+    pub id: usize,
     pub resolved_code: String,
     pub explanation: String,
 }
@@ -1789,12 +1825,313 @@ pub fn list_worktrees(repo_path: &str) -> Result<Vec<WorktreeEntry>, String> {
     Ok(entries)
 }
 
+fn is_ai_noise_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+
+    const LOCK_FILES: &[&str] = &[
+        "cargo.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "poetry.lock",
+        "pipfile.lock",
+        "composer.lock",
+        "gemfile.lock",
+        "go.sum",
+        "flake.lock",
+        "podfile.lock",
+        "uv.lock",
+        "pubspec.lock",
+        "shrinkwrap.json",
+    ];
+    if LOCK_FILES.contains(&file_name) {
+        return true;
+    }
+
+    const NOISE_DIRS: &[&str] = &[
+        "/dist/",
+        "/build/",
+        "/out/",
+        "/target/",
+        "/node_modules/",
+        "/.next/",
+        "/__snapshots__/",
+        "/vendor/",
+        "/gen/schemas/",
+    ];
+    let padded = format!("/{lower}");
+    if NOISE_DIRS.iter().any(|d| padded.contains(d)) {
+        return true;
+    }
+
+    const NOISE_EXTS: &[&str] = &[
+        ".min.js",
+        ".min.css",
+        ".map",
+        ".snap",
+        ".pb.go",
+        ".pb.rs",
+        ".generated.ts",
+        ".generated.js",
+        ".svg",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".ico",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".pdf",
+        ".zip",
+        ".gz",
+        ".wasm",
+    ];
+    NOISE_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn ai_file_priority(path: &str) -> u8 {
+    let lower = path.to_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    const CODE_EXTS: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".java", ".kt", ".kts",
+        ".swift", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cs", ".rb", ".php", ".vue",
+        ".svelte", ".sql", ".sh", ".bash", ".zsh", ".ps1",
+    ];
+    if CODE_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+        return 0;
+    }
+    const CONFIG_DOC_EXTS: &[&str] = &[
+        ".json", ".toml", ".yaml", ".yml", ".md", ".css", ".scss", ".less", ".html", ".xml",
+        ".gradle", ".cmake",
+    ];
+    if CONFIG_DOC_EXTS.iter().any(|ext| lower.ends_with(ext))
+        || matches!(file_name, "dockerfile" | "makefile" | "cmakelists.txt")
+    {
+        return 1;
+    }
+    2
+}
+
+fn truncate_long_diff_line(line: &str, max_chars: usize) -> String {
+    let char_count = line.chars().count();
+    if char_count <= max_chars {
+        return line.to_string();
+    }
+    let prefix: String = line.chars().take(max_chars).collect();
+    format!("{prefix}… (+{} chars)", char_count - max_chars)
+}
+
+fn extract_diff_file_path(section: &str) -> String {
+    let first_line = section.lines().next().unwrap_or("");
+    if let Some(rest) = first_line.strip_prefix("diff --git ") {
+        if let Some(idx) = rest.rfind(" b/") {
+            return rest[idx + 3..].trim().trim_matches('"').to_string();
+        }
+    }
+    for line in section.lines().take(6) {
+        if let Some(p) = line.strip_prefix("+++ b/") {
+            return p.trim().trim_matches('"').to_string();
+        }
+        if let Some(p) = line.strip_prefix("--- a/") {
+            return p.trim().trim_matches('"').to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn split_git_diff_by_file(raw_patch: &str) -> Vec<(String, String)> {
+    let mut sections = Vec::new();
+    let mut current = String::new();
+    for line in raw_patch.lines() {
+        if line.starts_with("diff --git ") && !current.is_empty() {
+            let path = extract_diff_file_path(&current);
+            sections.push((path, std::mem::take(&mut current)));
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+    if !current.trim().is_empty() {
+        let path = extract_diff_file_path(&current);
+        sections.push((path, current));
+    }
+    sections
+}
+
+fn clean_file_patch_lines(raw: &str) -> Vec<String> {
+    const MAX_LINE_CHARS: usize = 240;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        // Drop verbose git metadata lines that add tokens without semantic value
+        if line.starts_with("index ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+        {
+            continue;
+        }
+        out.push(truncate_long_diff_line(line, MAX_LINE_CHARS));
+    }
+    out
+}
+
+fn compress_diff_stat(stat: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = stat.trim().lines().collect();
+    if lines.len() <= max_lines + 1 {
+        return stat.trim().to_string();
+    }
+    let summary = lines.last().copied().unwrap_or("");
+    let body_count = lines.len().saturating_sub(1);
+    let kept = &lines[..max_lines.min(body_count)];
+    let omitted = body_count.saturating_sub(kept.len());
+    format!(
+        "{}\n... ({} more files omitted from stat)\n{}",
+        kept.join("\n"),
+        omitted,
+        summary
+    )
+}
+
+struct CompressedPatch {
+    text: String,
+    #[allow(dead_code)]
+    raw_chars: usize,
+    effective_code_chars: usize,
+    code_file_sections: Vec<(String, String)>,
+    omitted_noise_files: Vec<String>,
+}
+
+fn compress_git_patch(raw_patch: &str, max_total_chars: usize) -> CompressedPatch {
+    let raw_chars = raw_patch.chars().count();
+    let file_sections = split_git_diff_by_file(raw_patch);
+
+    let mut omitted_noise_files = Vec::new();
+    let mut code_files: Vec<(u8, usize, String, Vec<String>)> = Vec::new();
+
+    for (idx, (path, section)) in file_sections.into_iter().enumerate() {
+        if is_ai_noise_path(&path) {
+            omitted_noise_files.push(path);
+            continue;
+        }
+        let cleaned = clean_file_patch_lines(&section);
+        code_files.push((ai_file_priority(&path), idx, path, cleaned));
+    }
+
+    // Priority sort: source code first, then config/docs, then others; preserve original order within tie
+    code_files.sort_by_key(|(prio, idx, _, _)| (*prio, *idx));
+
+    let code_file_sections: Vec<(String, String)> = code_files
+        .iter()
+        .map(|(_, _, path, lines)| (path.clone(), lines.join("\n")))
+        .collect();
+    let effective_code_chars: usize = code_file_sections
+        .iter()
+        .map(|(_, body)| body.chars().count())
+        .sum();
+
+    let mut out_parts: Vec<String> = Vec::new();
+    if !omitted_noise_files.is_empty() {
+        let preview = if omitted_noise_files.len() <= 12 {
+            omitted_noise_files.join(", ")
+        } else {
+            format!(
+                "{}, ... (+{} more)",
+                omitted_noise_files[..12].join(", "),
+                omitted_noise_files.len() - 12
+            )
+        };
+        out_parts.push(format!(
+            "[Compressed: omitted {} lock/generated/binary file(s) from patch: {}]",
+            omitted_noise_files.len(),
+            preview
+        ));
+    }
+
+    let header_chars: usize = out_parts.iter().map(|s| s.chars().count() + 2).sum();
+    let mut remaining_budget = max_total_chars.saturating_sub(header_chars);
+    let total_files = code_files.len();
+    let mut omitted_code_files: Vec<String> = Vec::new();
+
+    for (pos, (_, _, path, lines)) in code_files.iter().enumerate() {
+        if remaining_budget < 200 {
+            omitted_code_files.push(path.clone());
+            continue;
+        }
+        let files_left = (total_files - pos).max(1);
+        // Fair share per remaining file (unused budget from small files rolls over naturally)
+        let fair_cap = (remaining_budget / files_left).clamp(500, 3_500);
+        let file_budget = fair_cap.min(remaining_budget);
+
+        let mut buf = String::new();
+        let mut used_chars = 0usize;
+        let mut included_lines = 0usize;
+        for line in lines {
+            let line_chars = line.chars().count() + 1;
+            if included_lines > 0 && used_chars + line_chars > file_budget {
+                break;
+            }
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+            used_chars += line_chars;
+            included_lines += 1;
+        }
+        let omitted_lines = lines.len().saturating_sub(included_lines);
+        if omitted_lines > 0 {
+            let marker = format!("\n... ({omitted_lines} more lines omitted in {path})");
+            used_chars += marker.chars().count();
+            buf.push_str(&marker);
+        }
+        remaining_budget = remaining_budget.saturating_sub(used_chars + 2);
+        out_parts.push(buf);
+    }
+
+    if !omitted_code_files.is_empty() {
+        out_parts.push(format!(
+            "[Compressed: {} additional file(s) omitted due to token budget (see Diff Stat): {}]",
+            omitted_code_files.len(),
+            omitted_code_files.iter().take(15).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+
+    let text = out_parts.join("\n\n");
+    logger::info(
+        "ai-ctx",
+        format!(
+            "compress_git_patch raw_chars={} effective_code_chars={} out_chars={} code_files={} noise_omitted={} budget_omitted={}",
+            raw_chars,
+            effective_code_chars,
+            text.chars().count(),
+            total_files,
+            omitted_noise_files.len(),
+            omitted_code_files.len()
+        ),
+    );
+
+    CompressedPatch {
+        text,
+        raw_chars,
+        effective_code_chars,
+        code_file_sections,
+        omitted_noise_files,
+    }
+}
+
 fn collect_diff_for_ai(repo_path: &str, files: &[String]) -> Result<String, String> {
-    const MAX_CHARS: usize = 8_000;
+    const MAX_PATCH_CHARS: usize = 10_000;
+    const MAX_TOTAL_CHARS: usize = 12_500;
     let mut sections = Vec::new();
 
-    // 1. Stat summary
-    let mut stat_args: Vec<&str> = vec!["diff", "HEAD", "--stat"];
+    // 1. Stat summary (wide width to prevent `...` path truncation that confuses reasoning models)
+    let mut stat_args: Vec<&str> = vec!["diff", "HEAD", "--stat=1000,1000"];
     if !files.is_empty() {
         stat_args.push("--");
         for f in files {
@@ -1803,11 +2140,14 @@ fn collect_diff_for_ai(repo_path: &str, files: &[String]) -> Result<String, Stri
     }
     let stat_out = run_git_optional(repo_path, &stat_args);
     if !stat_out.trim().is_empty() {
-        sections.push(format!("=== Diff Stat ===\n{}", stat_out.trim()));
+        sections.push(format!(
+            "=== Diff Stat ===\n{}",
+            compress_diff_stat(&stat_out, 80)
+        ));
     }
 
-    // 2. Patch diff against HEAD (tracked files)
-    let mut diff_args: Vec<&str> = vec!["diff", "HEAD", "--unified=2"];
+    // 2. Patch diff against HEAD (tracked files, compressed with noise filtering & fair per-file budget)
+    let mut diff_args: Vec<&str> = vec!["diff", "HEAD", "--unified=1"];
     if !files.is_empty() {
         diff_args.push("--");
         for f in files {
@@ -1816,7 +2156,10 @@ fn collect_diff_for_ai(repo_path: &str, files: &[String]) -> Result<String, Stri
     }
     let diff_out = run_git_optional(repo_path, &diff_args);
     if !diff_out.trim().is_empty() {
-        sections.push(format!("=== Patch ===\n{}", diff_out.trim()));
+        let compressed = compress_git_patch(&diff_out, MAX_PATCH_CHARS);
+        if !compressed.text.trim().is_empty() {
+            sections.push(format!("=== Patch ===\n{}", compressed.text.trim()));
+        }
     }
 
     // 3. Untracked files among selected files (or all untracked if none specified)
@@ -1830,11 +2173,15 @@ fn collect_diff_for_ai(repo_path: &str, files: &[String]) -> Result<String, Stri
         if !selected_set.is_empty() && !selected_set.contains(path) {
             continue;
         }
+        if is_ai_noise_path(path) {
+            untracked_parts.push(format!("New lock/generated file (omitted): {path}"));
+            continue;
+        }
         let full = Path::new(repo_path).join(path);
         let preview = match fs::read(&full) {
             Ok(bytes) if !is_binary_bytes(&bytes) => {
                 let text = normalize_newlines(&String::from_utf8_lossy(&bytes));
-                let snippet: String = text.chars().take(1500).collect();
+                let snippet: String = text.chars().take(1200).collect();
                 format!("--- /dev/null\n+++ b/{path}\n{snippet}")
             }
             _ => format!("New binary file: {path}"),
@@ -1853,8 +2200,8 @@ fn collect_diff_for_ai(repo_path: &str, files: &[String]) -> Result<String, Stri
         return Err("No diff content found for selected files.".to_string());
     }
 
-    if combined.chars().count() > MAX_CHARS {
-        let mut truncated: String = combined.chars().take(MAX_CHARS).collect();
+    if combined.chars().count() > MAX_TOTAL_CHARS {
+        let mut truncated: String = combined.chars().take(MAX_TOTAL_CHARS).collect();
         truncated.push_str("\n\n...[diff truncated for token limit]");
         Ok(truncated)
     } else {
@@ -2038,37 +2385,6 @@ pub fn build_create_pr_url(
     Ok(url)
 }
 
-fn build_skill_instructions_block(skill_paths: &[String]) -> String {
-    let mut seen = HashSet::new();
-    let mut blocks = Vec::new();
-    for raw in skill_paths {
-        let p = raw.trim();
-        if p.is_empty() || !seen.insert(p.to_string()) {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(p) else {
-            continue;
-        };
-        let dir_path = Path::new(p).parent();
-        let skill_dir = dir_path
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let fallback_name = dir_path
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("skill");
-        let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
-        blocks.push(format!(
-            "=== Agent Skill: {skill_name} ===\n\
-             Skill Directory: {skill_dir} (resolve any relative script/reference paths in the skill from this directory)\n\
-             Skill File: {p}\n\n\
-             {}",
-            content.trim()
-        ));
-    }
-    blocks.join("\n\n")
-}
-
 fn parse_commit_gen_json(raw: &str) -> Option<AiCommitGenResult> {
     let cleaned = clean_ai_commit_output(raw);
     let try_parse = |s: &str| -> Option<serde_json::Value> {
@@ -2136,6 +2452,52 @@ fn parse_commit_gen_json(raw: &str) -> Option<AiCommitGenResult> {
     })
 }
 
+fn is_rdm_skills_bundle(dir_path: Option<&Path>, fallback_name: &str) -> bool {
+    if fallback_name.to_lowercase().contains("rdm-skills") {
+        return true;
+    }
+    dir_path
+        .map(|d| d.join("scripts").join("rdm_api.py").is_file())
+        .unwrap_or(false)
+}
+
+fn build_review_skill_instructions_block(skill_paths: &[String]) -> String {
+    let mut seen = HashSet::new();
+    let mut blocks = Vec::new();
+    for raw in skill_paths {
+        let p = raw.trim();
+        if p.is_empty() || !seen.insert(p.to_string()) {
+            continue;
+        }
+        let path_obj = Path::new(p);
+        let dir_path = path_obj.parent();
+        let fallback_name = dir_path
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill");
+        // Skip RDM task/commit/PR workflow bundles during code review — they contain ~18KB of
+        // API tables and CLI procedures unrelated to code review and slow down reasoning models.
+        if is_rdm_skills_bundle(dir_path, fallback_name) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(p) else {
+            continue;
+        };
+        let skill_dir = dir_path
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
+        blocks.push(format!(
+            "=== Agent Skill: {skill_name} ===\n\
+             Skill Directory: {skill_dir}\n\
+             Skill File: {p}\n\n\
+             {}",
+            truncate_str_chars(content.trim(), 4000)
+        ));
+    }
+    blocks.join("\n\n")
+}
+
 fn build_commit_skill_instructions_block(skill_paths: &[String]) -> String {
     let mut seen = HashSet::new();
     let mut blocks = Vec::new();
@@ -2149,9 +2511,31 @@ fn build_commit_skill_instructions_block(skill_paths: &[String]) -> String {
         let skill_dir = dir_path
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_default();
+        let fallback_name = dir_path
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill");
 
-        // If this is a multi-skill bundle (e.g. rdm-skills-plus/SKILL.md) with a dedicated
-        // commit sub-skill under `skills/`, inline it directly for faster, cleaner prompts.
+        // For rdm-skills-plus, GitMerged already prefetches RDM tasks via `prepare-commit`
+        // and handles confirmation UI + git commit/push natively. Injecting the full ~8KB
+        // terminal agent guide causes reasoning models to waste thousands of thinking tokens
+        // reconciling conflicting CLI instructions (e.g. y/yc/n/c menus, shell scripts).
+        if is_rdm_skills_bundle(dir_path, fallback_name) {
+            blocks.push(
+                "=== Agent Skill: rdm-commit-code (Compact Rules for GitMerged) ===\n\
+                 - Commit types: feat, fix, refactor, perf, docs, chore, test.\n\
+                 - Subject format: `<type>: <concise action + target>` (no extra `(scope)` unless needed); optional short bullet body for multi-part changes.\n\
+                 - Task association is REQUIRED: match the best task from `Pre-fetched RDM Tasks` (or `Last Commit Task ID` if present); if none clearly matches or multiple candidates are ambiguous, return the `needs_input` JSON so the user can choose.\n\
+                 - Trailer format:\n\
+                   - `RELEVANTS: #<identifier>` (required, space after colon; comma-separated for multiple).\n\
+                   - `CLOSES: #<identifier>` (ONLY when the user explicitly asks to close the task; do NOT add by default; never modify RDM status)."
+                    .to_string(),
+            );
+            continue;
+        }
+
+        // If this is a multi-skill bundle with a dedicated commit sub-skill under `skills/`,
+        // inline it directly for faster, cleaner prompts.
         let commit_subskill = dir_path.and_then(|d| {
             let sub_dir = d.join("skills");
             let entries = fs::read_dir(&sub_dir).ok()?;
@@ -2177,10 +2561,6 @@ fn build_commit_skill_instructions_block(skill_paths: &[String]) -> String {
         let Ok(content) = fs::read_to_string(target_path) else {
             continue;
         };
-        let fallback_name = dir_path
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("skill");
         let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
         blocks.push(format!(
             "=== Agent Skill: {skill_name} ===\n\
@@ -2188,7 +2568,7 @@ fn build_commit_skill_instructions_block(skill_paths: &[String]) -> String {
              Skill File: {}\n\n\
              {}",
             target_path.to_string_lossy(),
-            content.trim()
+            truncate_str_chars(content.trim(), 4000)
         ));
     }
     blocks.join("\n\n")
@@ -2387,39 +2767,947 @@ pub fn generate_ai_commit_message(
     })
 }
 
+fn valid_repo_cwd(repo_path: Option<&str>) -> Option<&str> {
+    repo_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && Path::new(p).is_dir())
+}
+
+fn truncate_str_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}\n...(truncated)")
+    } else {
+        collected
+    }
+}
+
+fn collect_merge_intent_context(repo_path: &str, file_path: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    let head_branch = run_git_optional(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .trim()
+        .to_string();
+    if !head_branch.is_empty() {
+        parts.push(format!("Current branch (OURS): {head_branch}"));
+    }
+
+    let has_merge_head = run_git(repo_path, &["rev-parse", "--verify", "MERGE_HEAD"]).is_ok();
+    let has_rebase_head = run_git(repo_path, &["rev-parse", "--verify", "REBASE_HEAD"]).is_ok();
+    let has_cherry_head = run_git(repo_path, &["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).is_ok();
+
+    if has_merge_head {
+        let merge_msg_path = run_git_optional(repo_path, &["rev-parse", "--git-path", "MERGE_MSG"])
+            .trim()
+            .to_string();
+        if !merge_msg_path.is_empty() {
+            let full_path = if Path::new(&merge_msg_path).is_absolute() {
+                std::path::PathBuf::from(&merge_msg_path)
+            } else {
+                Path::new(repo_path).join(&merge_msg_path)
+            };
+            if let Ok(content) = fs::read_to_string(&full_path) {
+                if let Some(first_line) = content.lines().find(|l| !l.trim().is_empty()) {
+                    parts.push(format!("Merge operation: {}", first_line.trim()));
+                }
+            }
+        }
+
+        let mut ours_commits = run_git_optional(
+            repo_path,
+            &["log", "--oneline", "-n", "5", "MERGE_HEAD..HEAD", "--", file_path],
+        )
+        .trim()
+        .to_string();
+        if ours_commits.is_empty() {
+            ours_commits = run_git_optional(
+                repo_path,
+                &["log", "--oneline", "-n", "5", "MERGE_HEAD..HEAD"],
+            )
+            .trim()
+            .to_string();
+        }
+        if !ours_commits.is_empty() {
+            parts.push(format!("Recent OURS commits:\n{ours_commits}"));
+        }
+
+        let mut theirs_commits = run_git_optional(
+            repo_path,
+            &["log", "--oneline", "-n", "5", "HEAD..MERGE_HEAD", "--", file_path],
+        )
+        .trim()
+        .to_string();
+        if theirs_commits.is_empty() {
+            theirs_commits = run_git_optional(
+                repo_path,
+                &["log", "--oneline", "-n", "5", "HEAD..MERGE_HEAD"],
+            )
+            .trim()
+            .to_string();
+        }
+        if !theirs_commits.is_empty() {
+            parts.push(format!("Recent THEIRS commits:\n{theirs_commits}"));
+        }
+    } else if has_rebase_head || has_cherry_head {
+        let incoming_ref = if has_rebase_head { "REBASE_HEAD" } else { "CHERRY_PICK_HEAD" };
+        let op_label = if has_rebase_head { "Rebase" } else { "Cherry-pick" };
+        let incoming_commit = run_git_optional(repo_path, &["log", "-1", "--oneline", incoming_ref])
+            .trim()
+            .to_string();
+        if !incoming_commit.is_empty() {
+            parts.push(format!("{op_label} incoming commit (THEIRS): {incoming_commit}"));
+        }
+        let ours_commits = run_git_optional(
+            repo_path,
+            &["log", "--oneline", "-n", "4", "HEAD", "--", file_path],
+        )
+        .trim()
+        .to_string();
+        if !ours_commits.is_empty() {
+            parts.push(format!("Recent HEAD commits touching this file:\n{ours_commits}"));
+        }
+    } else {
+        let recent = run_git_optional(
+            repo_path,
+            &["log", "--oneline", "-n", "4", "HEAD", "--", file_path],
+        )
+        .trim()
+        .to_string();
+        if !recent.is_empty() {
+            parts.push(format!("Recent commits touching this file:\n{recent}"));
+        }
+    }
+
+    if parts.is_empty() {
+        String::new()
+    } else {
+        truncate_str_chars(&parts.join("\n\n"), 1400)
+    }
+}
+
+fn extract_balanced_json_slice(text: &str, open_ch: char, close_ch: char) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut start_idx: Option<usize> = None;
+    let mut depth: i32 = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (idx, ch) in text.char_indices() {
+        if start_idx.is_none() {
+            if ch == open_ch {
+                start_idx = Some(idx);
+                depth = 1;
+            }
+            continue;
+        }
+
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            c if c == open_ch => depth += 1,
+            c if c == close_ch => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = idx + ch.len_utf8();
+                    if end <= bytes.len() {
+                        return Some(&text[start_idx.unwrap()..end]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_json_value(raw: &str) -> Option<serde_json::Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return Some(v);
+    }
+
+    let cleaned = clean_ai_commit_output(trimmed);
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&cleaned) {
+        return Some(v);
+    }
+
+    // Try fenced code blocks (```json ... ``` or ``` ... ```)
+    let mut rest = trimmed;
+    while let Some(fence_start) = rest.find("```") {
+        let after_ticks = &rest[fence_start + 3..];
+        let after_lang = match after_ticks.find('\n') {
+            Some(nl) => &after_ticks[nl + 1..],
+            None => break,
+        };
+        if let Some(fence_end) = after_lang.find("```") {
+            let candidate = after_lang[..fence_end].trim();
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) {
+                return Some(v);
+            }
+            rest = &after_lang[fence_end + 3..];
+        } else {
+            break;
+        }
+    }
+
+    // Try balanced outermost JSON array or object (prefer whichever appears earlier)
+    let first_obj = trimmed.find('{');
+    let first_arr = trimmed.find('[');
+    let order: [(char, char); 2] = match (first_arr, first_obj) {
+        (Some(a), Some(o)) if a < o => [('[', ']'), ('{', '}')],
+        (Some(_), None) => [('[', ']'), ('{', '}')],
+        _ => [('{', '}'), ('[', ']')],
+    };
+
+    for (open_ch, close_ch) in order {
+        let mut search_from = 0;
+        while let Some(rel) = trimmed[search_from..].find(open_ch) {
+            let abs = search_from + rel;
+            if let Some(slice) = extract_balanced_json_slice(&trimmed[abs..], open_ch, close_ch) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(slice) {
+                    return Some(v);
+                }
+            }
+            search_from = abs + 1;
+        }
+    }
+
+    None
+}
+
+fn format_hunk_context_block(hunk: &AiConflictHunkInput) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let header = if hunk.start_line > 0 {
+        format!("### Conflict Hunk #{} (around line {})", hunk.id, hunk.start_line)
+    } else {
+        format!("### Conflict Hunk #{}", hunk.id)
+    };
+    sections.push(header);
+
+    if !hunk.context_before.trim().is_empty() {
+        sections.push(format!(
+            "--- CONTEXT BEFORE (read-only, do NOT repeat in resolvedCode) ---\n{}",
+            truncate_str_chars(&hunk.context_before, 2600)
+        ));
+    }
+
+    sections.push(format!("=== BASE (Common Ancestor) ===\n{}", hunk.base_text));
+    sections.push(format!("=== OURS (Local) ===\n{}", hunk.ours_text));
+    sections.push(format!("=== THEIRS (Remote) ===\n{}", hunk.theirs_text));
+
+    if !hunk.context_after.trim().is_empty() {
+        sections.push(format!(
+            "--- CONTEXT AFTER (read-only, do NOT repeat in resolvedCode) ---\n{}",
+            truncate_str_chars(&hunk.context_after, 2600)
+        ));
+    }
+
+    sections.join("\n\n")
+}
+
+fn parse_batch_conflict_resolutions(
+    raw: &str,
+    expected_ids: &[usize],
+) -> Result<Vec<AiBatchConflictItem>, String> {
+    let val = extract_json_value(raw)
+        .ok_or_else(|| "AI response did not contain valid JSON for batch conflict resolution.".to_string())?;
+
+    let arr = if let Some(a) = val.as_array() {
+        a.as_slice()
+    } else if let Some(a) = val
+        .get("resolutions")
+        .or_else(|| val.get("hunks"))
+        .or_else(|| val.get("items"))
+        .and_then(|v| v.as_array())
+    {
+        a.as_slice()
+    } else {
+        return Err("AI batch JSON must be an array or an object containing `resolutions`.".to_string());
+    };
+
+    let expected_set: HashSet<usize> = expected_ids.iter().copied().collect();
+    let mut results: Vec<AiBatchConflictItem> = Vec::new();
+    let mut seen: HashSet<usize> = HashSet::new();
+
+    for item in arr {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .or_else(|| {
+                item.get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.trim().trim_start_matches('#').parse::<u64>().ok())
+            })
+            .map(|n| n as usize);
+        let code = item
+            .get("resolvedCode")
+            .or_else(|| item.get("resolved_code"))
+            .and_then(|v| v.as_str());
+        if let (Some(id), Some(code)) = (id, code) {
+            if (!expected_set.is_empty() && !expected_set.contains(&id)) || !seen.insert(id) {
+                continue;
+            }
+            let explanation = item
+                .get("explanation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            results.push(AiBatchConflictItem {
+                id,
+                resolved_code: normalize_newlines(code),
+                explanation,
+            });
+        }
+    }
+
+    if results.is_empty() {
+        return Err("AI returned JSON, but no valid conflict resolutions matched the requested hunk IDs.".to_string());
+    }
+
+    Ok(results)
+}
+
+fn execute_readonly_repo_tool(repo_path: &str, name: &str, args: &serde_json::Value) -> String {
+    match name {
+        "read_file_lines" => {
+            let rel_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if rel_path.is_empty() {
+                return "Error: `path` is required.".to_string();
+            }
+            let repo_canon = match fs::canonicalize(repo_path) {
+                Ok(p) => p,
+                Err(e) => return format!("Error resolving repository root: {e}"),
+            };
+            let candidate = Path::new(repo_path).join(rel_path);
+            let target_canon = match fs::canonicalize(&candidate) {
+                Ok(p) => p,
+                Err(e) => return format!("Error opening `{rel_path}`: {e}"),
+            };
+            if !target_canon.starts_with(&repo_canon) || !target_canon.is_file() {
+                return format!("Error: `{rel_path}` is outside the repository or not a file.");
+            }
+            let content = match fs::read_to_string(&target_canon) {
+                Ok(c) => c,
+                Err(e) => return format!("Error reading `{rel_path}`: {e}"),
+            };
+            let lines: Vec<&str> = content.lines().collect();
+            let start = args
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let requested_end = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or((start + 80) as u64) as usize;
+            let end = requested_end.min(start + 120).min(lines.len());
+            if start > lines.len() {
+                return format!("File `{rel_path}` has {} lines (requested start_line={start}).", lines.len());
+            }
+            let mut out = String::new();
+            for (idx, line) in lines[start - 1..end].iter().enumerate() {
+                out.push_str(&format!("{}: {}\n", start + idx, line));
+            }
+            truncate_str_chars(&out, 6000)
+        }
+        "search_symbol" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                return "Error: `query` is required.".to_string();
+            }
+            let path_glob = args
+                .get("path_glob")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut git_args: Vec<&str> = vec!["grep", "-n", "-I", "-F", "--max-count", "8", query];
+            if let Some(glob) = path_glob {
+                git_args.push("--");
+                git_args.push(glob);
+            }
+            let raw = run_git_optional(repo_path, &git_args);
+            let lines: Vec<&str> = raw.lines().take(30).collect();
+            if lines.is_empty() {
+                format!("No matches found for `{query}`.")
+            } else {
+                truncate_str_chars(&lines.join("\n"), 4000)
+            }
+        }
+        "git_log_file" => {
+            let rel_path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if rel_path.is_empty() {
+                return "Error: `path` is required.".to_string();
+            }
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5)
+                .clamp(1, 10)
+                .to_string();
+            let raw = run_git_optional(repo_path, &["log", "--oneline", "-n", &limit, "--", rel_path]);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                format!("No git history found for `{rel_path}`.")
+            } else {
+                truncate_str_chars(trimmed, 2000)
+            }
+        }
+        _ => format!("Unknown tool `{name}`."),
+    }
+}
+
+fn post_json_with_curl(
+    endpoint: &str,
+    headers: &[String],
+    body_str: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    use std::io::Write;
+
+    let timeout_str = timeout_secs.to_string();
+    let mut cmd = Command::new("curl");
+    hide_windows_console(&mut cmd);
+    cmd.args([
+        "-sS",
+        "--connect-timeout",
+        "30",
+        "--max-time",
+        &timeout_str,
+        "-X",
+        "POST",
+        endpoint,
+        "-H",
+        "Content-Type: application/json",
+    ]);
+    for h in headers {
+        cmd.args(["-H", h]);
+    }
+    cmd.args(["--data-binary", "@-"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let cancel_guard = AiCancelGuard::register();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+    cancel_guard.attach_pid(child.id());
+    if cancel_guard.is_cancelled() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("AI request cancelled by user.".to_string());
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body_str.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to read AI response: {e}"))?;
+    if cancel_guard.is_cancelled() {
+        return Err("AI request cancelled by user.".to_string());
+    }
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("curl exited with {}", output.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn call_openai_with_readonly_tools(
+    config: &AiCommitConfig,
+    repo_path: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    const MAX_ROUNDS: usize = 3;
+
+    let base = config.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("AI Base URL is not configured.".to_string());
+    }
+    if config.model.trim().is_empty() {
+        return Err("AI Model is not configured.".to_string());
+    }
+    let endpoint = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    };
+    let mut headers: Vec<String> = Vec::new();
+    if !config.api_key.trim().is_empty() {
+        headers.push(format!("Authorization: Bearer {}", config.api_key.trim()));
+    }
+
+    let tools = serde_json::json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file_lines",
+                "description": "Read a line range (max 120 lines) from a file inside the repository.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Repository-relative file path" },
+                        "start_line": { "type": "integer", "description": "1-based start line" },
+                        "end_line": { "type": "integer", "description": "1-based end line (inclusive)" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_symbol",
+                "description": "Search for a symbol, function, type, or literal string across the repository using git grep.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Exact symbol or string to search" },
+                        "path_glob": { "type": "string", "description": "Optional path/glob filter" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "git_log_file",
+                "description": "Show recent commit subjects touching a repository file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Repository-relative file path" },
+                        "limit": { "type": "integer", "description": "Number of commits (1-10)" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }
+    ]);
+
+    let mut messages: Vec<serde_json::Value> = vec![
+        serde_json::json!({ "role": "system", "content": system_prompt }),
+        serde_json::json!({ "role": "user", "content": user_prompt }),
+    ];
+
+    let started = Instant::now();
+    let mut emitted_bytes = 0usize;
+    let mut emit = |msg: &str| {
+        emitted_bytes += msg.len();
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&AiProgress {
+                elapsed_secs: started.elapsed().as_secs(),
+                output_bytes: emitted_bytes,
+                chunk: msg.to_string(),
+            });
+        }
+    };
+
+    emit("[Deep] Analyzing conflict with read-only repo tools...\n");
+
+    for round in 0..=MAX_ROUNDS {
+        let mut body = serde_json::json!({
+            "model": config.model.trim(),
+            "temperature": 0.2,
+            "messages": messages,
+        });
+        if round < MAX_ROUNDS {
+            body["tools"] = tools.clone();
+            body["tool_choice"] = serde_json::Value::String("auto".to_string());
+        }
+        let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+        let raw_resp = post_json_with_curl(&endpoint, &headers, &body_str, config.cli_timeout_secs())?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw_resp)
+            .map_err(|e| format!("Invalid OpenAI JSON response: {e}"))?;
+
+        if let Some(err) = parsed.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("API error");
+            return Err(format!("AI API error: {msg}"));
+        }
+
+        let message = parsed
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .ok_or_else(|| "AI response missing choices[0].message".to_string())?;
+
+        let tool_calls = message
+            .get("tool_calls")
+            .and_then(|t| t.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        if tool_calls.is_empty() || round == MAX_ROUNDS {
+            let content = message
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+            emit(&content);
+            return Ok(content);
+        }
+
+        messages.push(message.clone());
+
+        for tc in &tool_calls {
+            let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call");
+            let fn_name = tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args_raw = tc
+                .get("function")
+                .and_then(|f| f.get("arguments"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}");
+            let args_val: serde_json::Value =
+                serde_json::from_str(args_raw).unwrap_or_else(|_| serde_json::json!({}));
+
+            emit(&format!("[Deep] {fn_name}({args_raw})\n"));
+            let tool_out = execute_readonly_repo_tool(repo_path, fn_name, &args_val);
+            messages.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": tool_out,
+            }));
+        }
+    }
+
+    Err("Deep analysis exceeded maximum tool rounds without a final response.".to_string())
+}
+
+fn call_anthropic_with_readonly_tools(
+    config: &AiCommitConfig,
+    repo_path: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    const MAX_ROUNDS: usize = 3;
+
+    let base = config.base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() {
+        "https://api.anthropic.com"
+    } else {
+        base
+    };
+    if config.api_key.trim().is_empty() {
+        return Err("Anthropic API Key is required.".to_string());
+    }
+    if config.model.trim().is_empty() {
+        return Err("Anthropic Model is not configured.".to_string());
+    }
+    let endpoint = if base.ends_with("/v1/messages") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    };
+    let headers = vec![
+        format!("x-api-key: {}", config.api_key.trim()),
+        "anthropic-version: 2023-06-01".to_string(),
+    ];
+
+    let tools = serde_json::json!([
+        {
+            "name": "read_file_lines",
+            "description": "Read a line range (max 120 lines) from a file inside the repository.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository-relative file path" },
+                    "start_line": { "type": "integer", "description": "1-based start line" },
+                    "end_line": { "type": "integer", "description": "1-based end line (inclusive)" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "search_symbol",
+            "description": "Search for a symbol, function, type, or literal string across the repository using git grep.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Exact symbol or string to search" },
+                    "path_glob": { "type": "string", "description": "Optional path/glob filter" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "git_log_file",
+            "description": "Show recent commit subjects touching a repository file.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository-relative file path" },
+                    "limit": { "type": "integer", "description": "Number of commits (1-10)" }
+                },
+                "required": ["path"]
+            }
+        }
+    ]);
+
+    let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
+        "role": "user",
+        "content": user_prompt,
+    })];
+
+    let started = Instant::now();
+    let mut emitted_bytes = 0usize;
+    let mut emit = |msg: &str| {
+        emitted_bytes += msg.len();
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&AiProgress {
+                elapsed_secs: started.elapsed().as_secs(),
+                output_bytes: emitted_bytes,
+                chunk: msg.to_string(),
+            });
+        }
+    };
+
+    emit("[Deep] Analyzing conflict with read-only repo tools...\n");
+
+    for round in 0..=MAX_ROUNDS {
+        let mut body = serde_json::json!({
+            "model": config.model.trim(),
+            "max_tokens": 4096,
+            "system": system_prompt,
+            "messages": messages,
+        });
+        if round < MAX_ROUNDS {
+            body["tools"] = tools.clone();
+        }
+        let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+        let raw_resp = post_json_with_curl(&endpoint, &headers, &body_str, config.cli_timeout_secs())?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw_resp)
+            .map_err(|e| format!("Invalid Anthropic JSON response: {e}"))?;
+
+        if let Some(err) = parsed.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("Anthropic API error");
+            return Err(format!("Anthropic API error: {msg}"));
+        }
+
+        let content_blocks = parsed
+            .get("content")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut text_parts: Vec<String> = Vec::new();
+        let mut tool_uses: Vec<(String, String, serde_json::Value)> = Vec::new();
+        for block in &content_blocks {
+            match block.get("type").and_then(|t| t.as_str()) {
+                Some("text") => {
+                    if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                        text_parts.push(t.to_string());
+                    }
+                }
+                Some("tool_use") => {
+                    let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let input = block.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
+                    tool_uses.push((id, name, input));
+                }
+                _ => {}
+            }
+        }
+
+        if tool_uses.is_empty() || round == MAX_ROUNDS {
+            let combined = text_parts.join("\n");
+            emit(&combined);
+            return Ok(combined);
+        }
+
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": content_blocks,
+        }));
+
+        let mut tool_results: Vec<serde_json::Value> = Vec::new();
+        for (id, name, input) in tool_uses {
+            emit(&format!("[Deep] {name}({input})\n"));
+            let out = execute_readonly_repo_tool(repo_path, &name, &input);
+            tool_results.push(serde_json::json!({
+                "type": "tool_result",
+                "tool_use_id": id,
+                "content": out,
+            }));
+        }
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": tool_results,
+        }));
+    }
+
+    Err("Deep analysis exceeded maximum tool rounds without a final response.".to_string())
+}
+
+fn invoke_ai_for_conflict(
+    config: &AiCommitConfig,
+    cwd: Option<&str>,
+    deep_mode: bool,
+    system_prompt: &str,
+    user_prompt: &str,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    if deep_mode {
+        if let Some(repo_path) = cwd {
+            match config.provider.as_str() {
+                "anthropic" => {
+                    let res = call_anthropic_with_readonly_tools(
+                        config,
+                        repo_path,
+                        system_prompt,
+                        user_prompt,
+                        progress.as_mut().map(|cb| &mut **cb as &mut dyn FnMut(&AiProgress)),
+                    );
+                    if res.is_ok() {
+                        return res;
+                    }
+                    // Fallback to standard call if endpoint doesn't support tool calling
+                    logger::info("ai-conflict", format!("Deep Anthropic tool loop failed, falling back: {:?}", res.err()));
+                }
+                "cli" => {
+                    // CLI already has native repo access via `cwd`
+                }
+                _ => {
+                    let res = call_openai_with_readonly_tools(
+                        config,
+                        repo_path,
+                        system_prompt,
+                        user_prompt,
+                        progress.as_mut().map(|cb| &mut **cb as &mut dyn FnMut(&AiProgress)),
+                    );
+                    if res.is_ok() {
+                        return res;
+                    }
+                    logger::info("ai-conflict", format!("Deep OpenAI tool loop failed, falling back: {:?}", res.err()));
+                }
+            }
+        }
+    }
+    invoke_ai_model(config, cwd, system_prompt, user_prompt, progress)
+}
+
 pub fn ai_resolve_conflict(
+    repo_path: Option<&str>,
     file_path: &str,
-    base_text: &str,
-    ours_text: &str,
-    theirs_text: &str,
+    file_header: Option<&str>,
+    hunk: &AiConflictHunkInput,
+    user_instruction: Option<&str>,
+    previous_ai_code: Option<&str>,
+    deep_mode: bool,
     config: &AiCommitConfig,
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<AiConflictResolution, String> {
     let lang_rule = if config.language == "en" {
-        "Write the explanation in concise English (1-2 sentences)."
+        "Write `explanation` in concise English (1-2 sentences)."
     } else {
-        "请用简洁中文写 1-2 句话解释合并理由。"
+        "请用简洁中文在 `explanation` 中写 1-2 句话解释合并理由。"
+    };
+    let cli_rule = if config.provider == "cli" {
+        if deep_mode {
+            " Do NOT modify any files on disk. You may read up to 3 related repository files ONLY if needed to verify cross-file types/signatures, then return the final JSON."
+        } else {
+            " Do NOT modify any files on disk. Answer directly using the provided context without unnecessary tool calls."
+        }
+    } else if deep_mode {
+        " You may call the provided read-only repository tools if cross-file definitions or callers are needed, then return the final JSON."
+    } else {
+        ""
     };
 
     let system_prompt = format!(
-        "You are an expert software engineer resolving a 3-way Git merge conflict in `{file_path}`. \
-         Return a valid JSON object ONLY (no markdown fences) with exactly two string fields: \
-         `resolvedCode` (the exact merged code lines to replace the conflict hunk, preserving indentation) \
-         and `explanation` (brief rationale). {lang_rule}"
-    );
-    let user_prompt = format!(
-        "=== BASE (Common Ancestor) ===\n{base_text}\n\n=== OURS (Local) ===\n{ours_text}\n\n=== THEIRS (Remote) ===\n{theirs_text}"
+        "You are a senior software engineer resolving a 3-way Git merge conflict in `{file_path}`.\n\
+         Rules:\n\
+         1. Compare BASE -> OURS and BASE -> THEIRS separately to understand each branch's intent.\n\
+         2. Preserve non-conflicting additions, bug fixes, error handling, and logging from BOTH sides whenever semantically compatible.\n\
+         3. If a USER INSTRUCTION is provided, follow it with highest priority while keeping syntax valid.\n\
+         4. Return ONLY the replacement lines for the conflict hunk itself — do NOT repeat lines from CONTEXT BEFORE or CONTEXT AFTER, and preserve exact indentation and syntax.\n\
+         5. Return a valid JSON object ONLY (no markdown fences, no extra prose) with exactly two string fields: `resolvedCode` and `explanation`. {lang_rule}{cli_rule}"
     );
 
-    let raw = invoke_ai_model(config, None, &system_prompt, &user_prompt, progress)?;
-    let cleaned = clean_ai_commit_output(&raw);
+    let cwd = valid_repo_cwd(repo_path);
+    let mut user_sections: Vec<String> = Vec::new();
+    if let Some(rp) = cwd {
+        let intent = collect_merge_intent_context(rp, file_path);
+        if !intent.is_empty() {
+            user_sections.push(format!("=== GIT MERGE INTENT ===\n{intent}"));
+        }
+    }
+    if let Some(hdr) = file_header.map(str::trim).filter(|s| !s.is_empty()) {
+        user_sections.push(format!(
+            "=== FILE HEADER / IMPORTS (read-only) ===\n{}",
+            truncate_str_chars(hdr, 2500)
+        ));
+    }
+    user_sections.push(format_hunk_context_block(hunk));
+    if let Some(prev) = previous_ai_code.filter(|s| !s.trim().is_empty()) {
+        user_sections.push(format!(
+            "=== PREVIOUS AI ATTEMPT (for refinement reference) ===\n{}",
+            truncate_str_chars(prev, 3000)
+        ));
+    }
+    if let Some(inst) = user_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        user_sections.push(format!(
+            "=== USER INSTRUCTION (HIGHEST PRIORITY) ===\n{inst}"
+        ));
+    }
+    let user_prompt = user_sections.join("\n\n");
 
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-        if let Some(code) = val.get("resolvedCode").and_then(|v| v.as_str()) {
+    let raw = invoke_ai_for_conflict(config, cwd, deep_mode, &system_prompt, &user_prompt, progress)?;
+
+    if let Some(val) = extract_json_value(&raw) {
+        if let Some(code) = val
+            .get("resolvedCode")
+            .or_else(|| val.get("resolved_code"))
+            .and_then(|v| v.as_str())
+        {
             let explanation = val
                 .get("explanation")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
+                .trim()
                 .to_string();
             return Ok(AiConflictResolution {
                 resolved_code: normalize_newlines(code),
@@ -2429,10 +3717,88 @@ pub fn ai_resolve_conflict(
     }
 
     // Fallback: if model returned raw code without JSON wrapper, still usable
+    let cleaned = clean_ai_commit_output(&raw);
     Ok(AiConflictResolution {
         resolved_code: normalize_newlines(&cleaned),
         explanation: String::new(),
     })
+}
+
+pub fn ai_resolve_conflicts_batch(
+    repo_path: Option<&str>,
+    file_path: &str,
+    file_header: Option<&str>,
+    hunks: &[AiConflictHunkInput],
+    user_instruction: Option<&str>,
+    deep_mode: bool,
+    config: &AiCommitConfig,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<Vec<AiBatchConflictItem>, String> {
+    if hunks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let lang_rule = if config.language == "en" {
+        "Write each `explanation` in concise English (1-2 sentences)."
+    } else {
+        "请用简洁中文在每条 `explanation` 中写 1-2 句话解释合并理由。"
+    };
+    let cli_rule = if config.provider == "cli" {
+        if deep_mode {
+            " Do NOT modify any files on disk. You may read up to 3 related repository files ONLY if needed to verify cross-file types/signatures, then return the final JSON."
+        } else {
+            " Do NOT modify any files on disk. Answer directly using the provided context without unnecessary tool calls."
+        }
+    } else if deep_mode {
+        " You may call the provided read-only repository tools if cross-file definitions or callers are needed, then return the final JSON."
+    } else {
+        ""
+    };
+
+    let expected_ids: Vec<usize> = hunks.iter().map(|h| h.id).collect();
+    let ids_list = expected_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let system_prompt = format!(
+        "You are a senior software engineer resolving ALL {} 3-way Git merge conflicts in `{file_path}` in a single pass.\n\
+         Rules:\n\
+         1. Compare BASE -> OURS and BASE -> THEIRS for each hunk and ensure all resolved hunks in this file are mutually consistent (signatures, variables, error handling, control flow).\n\
+         2. Preserve non-conflicting additions, bug fixes, and logging from BOTH sides whenever semantically compatible.\n\
+         3. If a USER INSTRUCTION is provided, follow it with highest priority while keeping syntax valid.\n\
+         4. For each hunk, `resolvedCode` must contain ONLY the replacement lines for that hunk — do NOT repeat lines from CONTEXT BEFORE or CONTEXT AFTER, and preserve exact indentation.\n\
+         5. Return a valid JSON array ONLY (no markdown fences, no extra prose) containing one object per conflict hunk ID ({ids_list}), each with exact fields: `id` (number), `resolvedCode` (string), and `explanation` (string). {lang_rule}{cli_rule}",
+        hunks.len()
+    );
+
+    let cwd = valid_repo_cwd(repo_path);
+    let mut user_sections: Vec<String> = Vec::new();
+    if let Some(rp) = cwd {
+        let intent = collect_merge_intent_context(rp, file_path);
+        if !intent.is_empty() {
+            user_sections.push(format!("=== GIT MERGE INTENT ===\n{intent}"));
+        }
+    }
+    if let Some(hdr) = file_header.map(str::trim).filter(|s| !s.is_empty()) {
+        user_sections.push(format!(
+            "=== FILE HEADER / IMPORTS (read-only) ===\n{}",
+            truncate_str_chars(hdr, 2500)
+        ));
+    }
+    for h in hunks {
+        user_sections.push(format_hunk_context_block(h));
+    }
+    if let Some(inst) = user_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        user_sections.push(format!(
+            "=== USER INSTRUCTION (HIGHEST PRIORITY) ===\n{inst}"
+        ));
+    }
+    let user_prompt = user_sections.join("\n\n");
+
+    let raw = invoke_ai_for_conflict(config, cwd, deep_mode, &system_prompt, &user_prompt, progress)?;
+    parse_batch_conflict_resolutions(&raw, &expected_ids)
 }
 
 pub fn ai_review_changes(
@@ -2444,7 +3810,7 @@ pub fn ai_review_changes(
 ) -> Result<String, String> {
     let diff_text = collect_diff_for_ai(repo_path, files)?;
     let skill_block = if !skill_paths.is_empty() {
-        build_skill_instructions_block(skill_paths)
+        build_review_skill_instructions_block(skill_paths)
     } else {
         String::new()
     };
@@ -2584,31 +3950,632 @@ fn clean_ai_pr_output(raw: &str) -> String {
     text
 }
 
+fn pack_diff_batches(
+    sections: &[(String, String)],
+    batch_char_limit: usize,
+    max_batches: usize,
+) -> Vec<String> {
+    let mut batches: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_chars = 0usize;
+
+    for (path, body) in sections {
+        // Keep individual file slices bounded so one giant file doesn't overflow a batch
+        let per_file_limit = (batch_char_limit / 2).max(2_500);
+        let body_chars = body.chars().count();
+        let piece = if body_chars > per_file_limit {
+            let mut acc = String::new();
+            let mut used = 0usize;
+            let mut omitted = 0usize;
+            for line in body.lines() {
+                let lc = line.chars().count() + 1;
+                if used > 0 && used + lc > per_file_limit {
+                    omitted += 1;
+                    continue;
+                }
+                if !acc.is_empty() {
+                    acc.push('\n');
+                }
+                acc.push_str(line);
+                used += lc;
+            }
+            if omitted > 0 {
+                acc.push_str(&format!("\n... ({omitted} more lines omitted in {path})"));
+            }
+            acc
+        } else {
+            body.clone()
+        };
+        let piece_chars = piece.chars().count();
+
+        if current_chars > 0 && current_chars + piece_chars + 2 > batch_char_limit {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+            if batches.len() >= max_batches {
+                break;
+            }
+        }
+        if !current.is_empty() {
+            current.push_str("\n\n");
+            current_chars += 2;
+        }
+        current.push_str(&piece);
+        current_chars += piece_chars;
+    }
+
+    if !current.is_empty() && batches.len() < max_batches {
+        batches.push(current);
+    }
+    batches
+}
+
+fn summarize_large_pr_diff(
+    repo_path: &str,
+    compressed: &CompressedPatch,
+    config: &AiCommitConfig,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<Option<String>, String> {
+    const HIERARCHICAL_THRESHOLD_CHARS: usize = 30_000;
+    const BATCH_CHAR_LIMIT: usize = 12_000;
+    const MAX_BATCHES: usize = 4;
+
+    if compressed.effective_code_chars < HIERARCHICAL_THRESHOLD_CHARS
+        || compressed.code_file_sections.len() < 3
+    {
+        return Ok(None);
+    }
+
+    let batches = pack_diff_batches(
+        &compressed.code_file_sections,
+        BATCH_CHAR_LIMIT,
+        MAX_BATCHES,
+    );
+    if batches.len() < 2 {
+        return Ok(None);
+    }
+
+    logger::info(
+        "ai-ctx",
+        format!(
+            "large PR hierarchical compression triggered: effective_code_chars={} batches={}",
+            compressed.effective_code_chars,
+            batches.len()
+        ),
+    );
+
+    let lang_rule = if config.language == "en" {
+        "Respond in concise English bullet points."
+    } else {
+        "请用简洁中文要点输出。"
+    };
+    let stage1_sys = format!(
+        "You are a senior engineer compressing a large Git diff into a dense technical summary for PR authoring. \
+         For each file in this batch, list concrete behavior changes, key symbols/APIs modified, and potential risks. \
+         Do NOT call tools, do NOT write preamble, keep output under 400 words. {lang_rule}"
+    );
+
+    let total = batches.len();
+    let started = Instant::now();
+
+    // Stage 1 only compresses a diff batch into bullet points; cap reasoning effort so it stays fast.
+    let mut stage1_config = config.clone();
+    if stage1_config.reasoning_effort.as_deref() != Some("none")
+        && stage1_config.reasoning_effort.as_deref() != Some("default")
+    {
+        stage1_config.reasoning_effort = Some("low".to_string());
+    }
+
+    let mut summaries = Vec::with_capacity(total);
+
+    if config.provider != "cli" {
+        // HTTP providers: run all batch summaries concurrently to cut latency from N*T to ~1*T.
+        if let Some(cb) = progress.as_deref_mut() {
+            let banner = if config.language == "en" {
+                format!(
+                    "[Context Compression] Large diff ({} KB), summarizing {total} batches in parallel...\n",
+                    compressed.effective_code_chars / 1024
+                )
+            } else {
+                format!(
+                    "[上下文压缩] 变更较大（{} KB），正在并行分段摘要（共 {total} 段）...\n",
+                    compressed.effective_code_chars / 1024
+                )
+            };
+            cb(&AiProgress {
+                elapsed_secs: started.elapsed().as_secs(),
+                output_bytes: 0,
+                chunk: banner,
+            });
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<String, String>)>();
+        let results: Vec<Option<Result<String, String>>> = std::thread::scope(|s| {
+            for (idx, batch) in batches.iter().enumerate() {
+                let tx_i = tx.clone();
+                let cfg_ref = &stage1_config;
+                let sys_ref = &stage1_sys;
+                let user_prompt = format!("=== Diff Batch {}/{total} ===\n{batch}", idx + 1);
+                s.spawn(move || {
+                    let res = invoke_ai_model(cfg_ref, Some(repo_path), sys_ref, &user_prompt, None);
+                    let _ = tx_i.send((idx, res));
+                });
+            }
+            drop(tx);
+
+            let mut collected: Vec<Option<Result<String, String>>> = (0..total).map(|_| None).collect();
+            let mut completed = 0usize;
+            for (idx, res) in rx {
+                completed += 1;
+                if let Some(cb) = progress.as_deref_mut() {
+                    let step_msg = if config.language == "en" {
+                        format!("[Context Compression] Completed batch {completed}/{total}.\n")
+                    } else {
+                        format!("[上下文压缩] 已完成分段摘要 {completed}/{total}。\n")
+                    };
+                    cb(&AiProgress {
+                        elapsed_secs: started.elapsed().as_secs(),
+                        output_bytes: 0,
+                        chunk: step_msg,
+                    });
+                }
+                collected[idx] = Some(res);
+            }
+            collected
+        });
+
+        for (idx, item) in results.into_iter().enumerate() {
+            match item.unwrap_or_else(|| Err("Batch worker terminated unexpectedly".to_string())) {
+                Ok(summary) => {
+                    summaries.push(format!("### Batch {}/{total}\n{}", idx + 1, summary.trim()));
+                }
+                Err(e) if e.contains("cancelled by user") => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    logger::warn(
+                        "ai-ctx",
+                        format!(
+                            "batch {}/{total} summary failed ({e}), falling back to single-pass compressed diff",
+                            idx + 1
+                        ),
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+    } else {
+        // Local CLI provider: keep batches sequential to avoid workspace/CLI contention.
+        for (idx, batch) in batches.iter().enumerate() {
+            let banner = if config.language == "en" {
+                format!(
+                    "[Context Compression] Large diff ({} KB), summarizing batch {}/{}...\n",
+                    compressed.effective_code_chars / 1024,
+                    idx + 1,
+                    total
+                )
+            } else {
+                format!(
+                    "[上下文压缩] 变更较大（{} KB），正在分段摘要（{}/{}）...\n",
+                    compressed.effective_code_chars / 1024,
+                    idx + 1,
+                    total
+                )
+            };
+            if let Some(cb) = progress.as_deref_mut() {
+                cb(&AiProgress {
+                    elapsed_secs: started.elapsed().as_secs(),
+                    output_bytes: 0,
+                    chunk: banner,
+                });
+            }
+
+            let user_prompt = format!("=== Diff Batch {}/{total} ===\n{batch}", idx + 1);
+            let has_progress = progress.is_some();
+            let mut forward = |p: &AiProgress| {
+                if let Some(cb) = progress.as_deref_mut() {
+                    cb(p);
+                }
+            };
+            let batch_progress: Option<&mut dyn FnMut(&AiProgress)> = if has_progress {
+                Some(&mut forward)
+            } else {
+                None
+            };
+            match invoke_ai_model(
+                &stage1_config,
+                Some(repo_path),
+                &stage1_sys,
+                &user_prompt,
+                batch_progress,
+            ) {
+                Ok(summary) => {
+                    summaries.push(format!("### Batch {}/{total}\n{}", idx + 1, summary.trim()));
+                }
+                Err(e) if e.contains("cancelled by user") => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    logger::warn(
+                        "ai-ctx",
+                        format!(
+                            "batch {}/{total} summary failed ({e}), falling back to single-pass compressed diff",
+                            idx + 1
+                        ),
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    if let Some(cb) = progress.as_deref_mut() {
+        let done_msg = if config.language == "en" {
+            "[Context Compression] Batch summaries complete. Generating final PR description...\n"
+        } else {
+            "[上下文压缩] 分段摘要完成，正在汇总生成最终 PR 描述...\n"
+        };
+        cb(&AiProgress {
+            elapsed_secs: started.elapsed().as_secs(),
+            output_bytes: 0,
+            chunk: done_msg.to_string(),
+        });
+    }
+
+    let mut combined = String::new();
+    if !compressed.omitted_noise_files.is_empty() {
+        combined.push_str(&format!(
+            "[Compressed: omitted {} lock/generated/binary file(s) from patch]\n\n",
+            compressed.omitted_noise_files.len()
+        ));
+    }
+    combined.push_str(&summaries.join("\n\n"));
+    Ok(Some(combined))
+}
+
+/// Split a remote-tracking ref like `origin/master` or `origin/feat/foo` into `(remote, branch)`.
+fn split_remote_tracking_ref(repo_path: &str, remote_ref: &str) -> Option<(String, String)> {
+    let remotes_raw = run_git_optional(repo_path, &["remote"]);
+    let mut remotes: Vec<&str> = remotes_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Longest remote name first in case one remote name is a prefix of another
+    remotes.sort_by(|a, b| b.len().cmp(&a.len()));
+    for remote in remotes {
+        if let Some(branch) = remote_ref.strip_prefix(&format!("{remote}/")) {
+            if !branch.is_empty() {
+                return Some((remote.to_string(), branch.to_string()));
+            }
+        }
+    }
+    remote_ref
+        .split_once('/')
+        .map(|(r, b)| (r.to_string(), b.to_string()))
+}
+
+/// Resolve the PR diff base to the corresponding remote-tracking branch (e.g. `master` -> `origin/master`)
+/// and perform a fast single-branch `git fetch --no-tags` so PR diffs always compare against the latest
+/// remote target branch rather than a stale local or unfetched ref.
+/// Falls back gracefully if offline or if no matching remote branch exists.
+fn resolve_and_refresh_pr_diff_base(
+    repo_path: &str,
+    target_branch: &str,
+    language: &str,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> String {
+    let remote_ref: Option<String> = if run_git(
+        repo_path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/{target_branch}"),
+        ],
+    )
+    .is_ok()
+    {
+        Some(target_branch.to_string())
+    } else if run_git(
+        repo_path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{target_branch}"),
+        ],
+    )
+    .is_ok()
+    {
+        run_git(
+            repo_path,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                &format!("{target_branch}@{{u}}"),
+            ],
+        )
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let candidate = format!("origin/{target_branch}");
+            let full = format!("refs/remotes/{candidate}");
+            if run_git(repo_path, &["rev-parse", "--verify", "--quiet", &full]).is_ok() {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let Some(remote_ref) = remote_ref else {
+        return target_branch.to_string();
+    };
+
+    // Fast targeted fetch of ONLY the PR target branch (no tags, no other branches).
+    if let Some((remote, remote_branch)) = split_remote_tracking_ref(repo_path, &remote_ref) {
+        if let Some(cb) = progress.as_deref_mut() {
+            let msg = if language == "en" {
+                format!("[PR] Fetching latest `{remote_ref}` from remote...\n")
+            } else {
+                format!("[PR] 正在从远端同步最新 `{remote_ref}`...\n")
+            };
+            cb(&AiProgress {
+                elapsed_secs: 0,
+                output_bytes: 0,
+                chunk: msg,
+            });
+        }
+        let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
+        if let Err(e) = run_git(repo_path, &["fetch", "--no-tags", &remote, &refspec]) {
+            logger::warn(
+                "ai-pr",
+                format!("targeted fetch for `{remote_ref}` failed ({e}); using cached ref"),
+            );
+        }
+    }
+
+    if remote_ref != target_branch {
+        let counts = run_git_optional(
+            repo_path,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{target_branch}...{remote_ref}"),
+            ],
+        );
+        let mut parts = counts.split_whitespace();
+        let _local_only = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let remote_only = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        logger::info(
+            "ai-pr",
+            format!(
+                "using remote target `{remote_ref}` instead of local `{target_branch}` (behind={remote_only})"
+            ),
+        );
+        if let Some(cb) = progress.as_deref_mut() {
+            let msg = if remote_only > 0 {
+                if language == "en" {
+                    format!(
+                        "[PR] Comparing against latest remote `{remote_ref}` (local `{target_branch}` is behind by {remote_only} commit(s)).\n"
+                    )
+                } else {
+                    format!(
+                        "[PR] 已基于远端最新 `{remote_ref}` 计算变更（本地 `{target_branch}` 落后 {remote_only} 个提交）。\n"
+                    )
+                }
+            } else if language == "en" {
+                format!("[PR] Comparing against remote `{remote_ref}`.\n")
+            } else {
+                format!("[PR] 已基于远端 `{remote_ref}` 计算变更。\n")
+            };
+            cb(&AiProgress {
+                elapsed_secs: 0,
+                output_bytes: 0,
+                chunk: msg,
+            });
+        }
+    }
+
+    remote_ref
+}
+
+struct PrDiffContext {
+    commits_out: String,
+    stat_raw: String,
+    patch_raw: String,
+    /// Number of files present in 3-dot diff (`target...HEAD`) that are already identical in `target`
+    /// (typically from previous Squash Merge / Rebase Merge of a long-lived dev branch).
+    filtered_already_merged_files: usize,
+}
+
+fn collect_pr_changes(repo_path: &str, diff_target: &str) -> PrDiffContext {
+    // Use `git merge-tree --write-tree <target> HEAD` (Git 2.38+) to compute the exact virtual 3-way
+    // merge result onto `<target>` without touching the working tree or index.
+    // This gives the true net PR diff: it excludes both unrelated commits on `<target>` AND
+    // earlier commits on `HEAD` that were already squash-merged / cherry-picked into `<target>`.
+    if let Ok(tree_out) = run_git(repo_path, &["merge-tree", "--write-tree", diff_target, "HEAD"]) {
+        if let Some(merged_tree) = tree_out.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+            let stat_raw =
+                run_git_optional(repo_path, &["diff", "--stat=1000,1000", diff_target, merged_tree]);
+            let patch_raw =
+                run_git_optional(repo_path, &["diff", "--unified=1", diff_target, merged_tree]);
+
+            let net_files: Vec<String> = run_git_optional(
+                repo_path,
+                &["diff", "--name-only", diff_target, merged_tree],
+            )
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+
+            let three_dot_count = run_git_optional(
+                repo_path,
+                &["diff", "--name-only", &format!("{diff_target}...HEAD")],
+            )
+            .lines()
+            .filter(|s| !s.trim().is_empty())
+            .count();
+
+            let filtered = three_dot_count.saturating_sub(net_files.len());
+            let commits_out = if filtered > 0 && !net_files.is_empty() && net_files.len() <= 200 {
+                // Scope commit history to only commits touching the net changed files so already
+                // squash-merged history does not pollute the PR summary.
+                let range = format!("{diff_target}...HEAD");
+                let mut args: Vec<&str> = vec![
+                    "log",
+                    "--no-merges",
+                    "--cherry-pick",
+                    "--right-only",
+                    "-n",
+                    "30",
+                    "--format=- %h %s (%an)",
+                    &range,
+                    "--",
+                ];
+                for f in &net_files {
+                    args.push(f.as_str());
+                }
+                run_git_optional(repo_path, &args)
+            } else if filtered > 0 && net_files.is_empty() {
+                String::new()
+            } else {
+                run_git_optional(
+                    repo_path,
+                    &[
+                        "log",
+                        "--no-merges",
+                        "--cherry-pick",
+                        "--right-only",
+                        "-n",
+                        "60",
+                        "--format=- %h %s (%an)",
+                        &format!("{diff_target}...HEAD"),
+                    ],
+                )
+            };
+
+            if filtered > 0 {
+                logger::info(
+                    "ai-pr",
+                    format!(
+                        "merge-tree net diff excluded {filtered} already-merged file(s) (three_dot={three_dot_count}, net={})",
+                        net_files.len()
+                    ),
+                );
+            }
+
+            return PrDiffContext {
+                commits_out,
+                stat_raw,
+                patch_raw,
+                filtered_already_merged_files: filtered,
+            };
+        }
+    }
+
+    // Fallback when merge-tree hits a conflict or Git < 2.38: classic 3-dot diff.
+    let range = format!("{diff_target}..HEAD");
+    let commits_out = run_git_optional(
+        repo_path,
+        &["log", "--no-merges", "-n", "60", "--format=- %h %s (%an)", &range],
+    );
+    let stat_raw = run_git_optional(
+        repo_path,
+        &["diff", "--stat=1000,1000", &format!("{diff_target}...HEAD")],
+    );
+    let patch_raw = run_git_optional(
+        repo_path,
+        &["diff", "--unified=1", &format!("{diff_target}...HEAD")],
+    );
+    PrDiffContext {
+        commits_out,
+        stat_raw,
+        patch_raw,
+        filtered_already_merged_files: 0,
+    }
+}
+
 pub fn ai_generate_pr(
     repo_path: &str,
     target_branch: &str,
     pr_template_override: Option<&str>,
     skill_paths: &[String],
     config: &AiCommitConfig,
-    progress: Option<&mut dyn FnMut(&AiProgress)>,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
     let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".to_string());
+    let diff_target = {
+        let has_progress = progress.is_some();
+        let mut forward = |p: &AiProgress| {
+            if let Some(cb) = progress.as_deref_mut() {
+                cb(p);
+            }
+        };
+        let fetch_progress: Option<&mut dyn FnMut(&AiProgress)> = if has_progress {
+            Some(&mut forward)
+        } else {
+            None
+        };
+        resolve_and_refresh_pr_diff_base(repo_path, target_branch, &config.language, fetch_progress)
+    };
     let skill_block = if !skill_paths.is_empty() {
         build_pr_skill_instructions_block(skill_paths)
     } else {
         String::new()
     };
 
-    let range = format!("{target_branch}..HEAD");
-    let commits_out = run_git_optional(
-        repo_path,
-        &["log", "--no-merges", "-n", "60", "--format=- %h %s (%an)", &range],
-    );
-    let stat_out = run_git_optional(repo_path, &["diff", "--stat", &format!("{target_branch}...HEAD")]);
-    let patch_raw = run_git_optional(repo_path, &["diff", "--unified=1", &format!("{target_branch}...HEAD")]);
-    let patch: String = patch_raw.chars().take(12_000).collect();
+    let pr_diff = collect_pr_changes(repo_path, &diff_target);
+    if pr_diff.filtered_already_merged_files > 0 {
+        if let Some(cb) = progress.as_deref_mut() {
+            let msg = if config.language == "en" {
+                format!(
+                    "[PR] Excluded {} file(s) already merged into `{diff_target}` (e.g. via squash/rebase merge).\n",
+                    pr_diff.filtered_already_merged_files
+                )
+            } else {
+                format!(
+                    "[PR] 已自动排除 {} 个已合入 `{diff_target}` 的历史文件（如 Squash/Rebase 合并残留）。\n",
+                    pr_diff.filtered_already_merged_files
+                )
+            };
+            cb(&AiProgress {
+                elapsed_secs: 0,
+                output_bytes: 0,
+                chunk: msg,
+            });
+        }
+    }
+    let commits_out = pr_diff.commits_out;
+    let stat_out = compress_diff_stat(&pr_diff.stat_raw, 80);
+    let patch_raw = pr_diff.patch_raw;
+    let compressed = compress_git_patch(&patch_raw, 14_000);
+    let (patch_heading, patch_body) = {
+        let has_progress = progress.is_some();
+        let mut forward = |p: &AiProgress| {
+            if let Some(cb) = progress.as_deref_mut() {
+                cb(p);
+            }
+        };
+        let stage1_progress: Option<&mut dyn FnMut(&AiProgress)> = if has_progress {
+            Some(&mut forward)
+        } else {
+            None
+        };
+        match summarize_large_pr_diff(repo_path, &compressed, config, stage1_progress)? {
+            Some(hierarchical) => ("=== Hierarchical Diff Summary (Compressed) ===", hierarchical),
+            None => ("=== Diff Patch (Compressed) ===", compressed.text),
+        }
+    };
 
     // Priority:
     // 1) User-configured PR template (explicitly set in AI Settings)
@@ -2670,7 +4637,7 @@ pub fn ai_generate_pr(
         "You are an expert engineer authoring a Pull Request description from `{current_branch}` into `{target_branch}`.{skill_rule} {lang_rule}{tpl_rule}"
     );
     let pr_context = format!(
-        "=== Commits ({current_branch} vs {target_branch}) ===\n{commits_out}\n\n=== Diff Stat ===\n{stat_out}\n\n=== Diff Patch (truncated) ===\n{patch}"
+        "=== Commits ({current_branch} vs {target_branch}) ===\n{commits_out}\n\n=== Diff Stat ===\n{stat_out}\n\n{patch_heading}\n{patch_body}"
     );
     let user_prompt = if skill_block.is_empty() {
         pr_context
@@ -3469,10 +5436,63 @@ pub fn run_skill_in_terminal(
     }
 }
 
+fn should_retry_without_reasoning_effort(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    if lower.contains("cancelled") || lower.contains("timeout") || lower.contains("timed out") {
+        return false;
+    }
+    lower.contains("reasoning_effort")
+        || (lower.contains("ai api error:")
+            && (lower.contains("unrecognized")
+                || lower.contains("unknown")
+                || lower.contains("unsupported")
+                || lower.contains("extra_forbidden")
+                || lower.contains("not allowed")
+                || lower.contains("invalid parameter")))
+}
+
 fn call_openai_compatible_api(
     config: &AiCommitConfig,
     system_prompt: &str,
     user_prompt: &str,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> Result<String, String> {
+    let effort = config.effective_reasoning_effort();
+    let res = {
+        let has_progress = progress.is_some();
+        let mut forward = |p: &AiProgress| {
+            if let Some(cb) = progress.as_deref_mut() {
+                cb(p);
+            }
+        };
+        let cb: Option<&mut dyn FnMut(&AiProgress)> = if has_progress {
+            Some(&mut forward)
+        } else {
+            None
+        };
+        call_openai_compatible_api_once(config, system_prompt, user_prompt, effort, cb)
+    };
+    match res {
+        Ok(text) => Ok(text),
+        Err(err) if effort.is_some() && should_retry_without_reasoning_effort(&err) => {
+            logger::warn(
+                "ai-http",
+                format!(
+                    "provider rejected reasoning_effort={:?} ({err}); retrying without reasoning_effort",
+                    effort
+                ),
+            );
+            call_openai_compatible_api_once(config, system_prompt, user_prompt, None, progress)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn call_openai_compatible_api_once(
+    config: &AiCommitConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    reasoning_effort: Option<&str>,
     mut progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
     use std::io::{BufRead, BufReader, Write};
@@ -3499,16 +5519,30 @@ fn call_openai_compatible_api(
             { "role": "user", "content": user_prompt }
         ]
     });
+    if let Some(effort) = reasoning_effort {
+        body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+    }
     if use_stream {
         body["stream"] = serde_json::Value::Bool(true);
     }
     let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
 
+    let timeout_secs = config.cli_timeout_secs().to_string();
     let mut cmd = Command::new("curl");
     hide_windows_console(&mut cmd);
-    cmd.args(["-sS", "--max-time", "120", "-X", "POST"]);
+    cmd.args([
+        "-sS",
+        "--connect-timeout",
+        "30",
+        "--max-time",
+        &timeout_secs,
+        "-X",
+        "POST",
+    ]);
     if use_stream {
-        cmd.arg("-N");
+        // Abort if the stream stalls with no bytes received for 30 consecutive seconds,
+        // while allowing active streaming responses to run up to `cli_timeout_secs`.
+        cmd.args(["-N", "--speed-limit", "1", "--speed-time", "30"]);
     }
     cmd.args([&endpoint, "-H", "Content-Type: application/json"]);
     if !config.api_key.trim().is_empty() {
@@ -3520,19 +5554,38 @@ fn call_openai_compatible_api(
         .stderr(Stdio::piped());
 
     let started = Instant::now();
+    logger::info(
+        "ai-http",
+        format!(
+            "START provider={} model={} stream={} endpoint={} body_bytes={}",
+            config.provider,
+            config.model.trim(),
+            use_stream,
+            endpoint,
+            body_str.len()
+        ),
+    );
+    let cancel_guard = AiCancelGuard::register();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+    cancel_guard.attach_pid(child.id());
+    if cancel_guard.is_cancelled() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("AI request cancelled by user.".to_string());
+    }
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(body_str.as_bytes())
-            .map_err(|e| format!("Failed to write request body: {e}"))?;
+        let _ = stdin.write_all(body_str.as_bytes());
     }
 
     if !use_stream {
         let output = child
             .wait_with_output()
             .map_err(|e| format!("Failed to read AI response: {e}"))?;
+        if cancel_guard.is_cancelled() {
+            return Err("AI request cancelled by user.".to_string());
+        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(format!("AI request failed: {stderr}"));
@@ -3592,11 +5645,20 @@ fn call_openai_compatible_api(
     let mut accumulated = String::new();
     let mut raw_fallback = String::new();
     let mut saw_sse = false;
+    let mut saw_done = false;
+    let mut cancelled = false;
     let mut stream_bytes: usize = 0;
+    let mut reasoning_bytes: usize = 0;
+    let mut raw_sse_bytes: usize = 0;
+    let mut unmatched_sample: Option<String> = None;
     let mut api_error: Option<String> = None;
 
     let reader = BufReader::new(stdout);
     for line_res in reader.lines() {
+        if cancel_guard.is_cancelled() {
+            cancelled = true;
+            break;
+        }
         let Ok(line) = line_res else {
             break;
         };
@@ -3606,8 +5668,10 @@ fn call_openai_compatible_api(
         }
         if let Some(data) = trimmed.strip_prefix("data:") {
             saw_sse = true;
+            raw_sse_bytes += line.len();
             let payload = data.trim();
             if payload == "[DONE]" {
+                saw_done = true;
                 break;
             }
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
@@ -3622,6 +5686,8 @@ fn call_openai_compatible_api(
                 }
                 let reasoning = json
                     .pointer("/choices/0/delta/reasoning_content")
+                    .or_else(|| json.pointer("/choices/0/delta/reasoning"))
+                    .or_else(|| json.pointer("/choices/0/delta/thinking"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let delta = json
@@ -3629,6 +5695,7 @@ fn call_openai_compatible_api(
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if !reasoning.is_empty() {
+                    reasoning_bytes += reasoning.len();
                     stream_bytes += reasoning.len();
                     if let Some(cb) = progress.as_deref_mut() {
                         cb(&AiProgress {
@@ -3649,11 +5716,22 @@ fn call_openai_compatible_api(
                         });
                     }
                 }
+                if reasoning.is_empty() && delta.is_empty() && unmatched_sample.is_none() {
+                    unmatched_sample = Some(truncate_for_log(payload, 240));
+                }
+            } else if unmatched_sample.is_none() {
+                unmatched_sample = Some(truncate_for_log(payload, 240));
             }
         } else {
             raw_fallback.push_str(&line);
             raw_fallback.push('\n');
         }
+    }
+    if cancel_guard.is_cancelled() {
+        cancelled = true;
+    }
+    if saw_done || cancelled || api_error.is_some() {
+        let _ = child.kill();
     }
 
     let status = child
@@ -3661,10 +5739,32 @@ fn call_openai_compatible_api(
         .map_err(|e| format!("Failed to wait for curl: {e}"))?;
     let stderr = stderr_handle.join().unwrap_or_default().trim().to_string();
 
+    logger::info(
+        "ai-http",
+        format!(
+            "END ({}ms) status={} saw_sse={} saw_done={} cancelled={} raw_sse_bytes={} reasoning_bytes={} content_bytes={} sample={}",
+            started.elapsed().as_millis(),
+            status,
+            saw_sse,
+            saw_done,
+            cancelled,
+            raw_sse_bytes,
+            reasoning_bytes,
+            accumulated.len(),
+            unmatched_sample.as_deref().unwrap_or("-")
+        ),
+    );
+
+    if cancelled {
+        return Err("AI request cancelled by user.".to_string());
+    }
     if let Some(err) = api_error {
         return Err(err);
     }
     if !status.success() && accumulated.is_empty() && raw_fallback.trim().is_empty() {
+        if stderr.contains("Operation too slow") || stderr.contains("Less than 1 bytes/sec") {
+            return Err("AI 流式输出超过 30 秒无新响应，已自动中断。".to_string());
+        }
         return Err(format!("AI request failed: {stderr}"));
     }
 
@@ -3761,12 +5861,13 @@ fn call_anthropic_api(
     });
     let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
 
+    let timeout_secs = config.cli_timeout_secs().to_string();
     let mut cmd = Command::new("curl");
     hide_windows_console(&mut cmd);
     cmd.args([
         "-sS",
         "--max-time",
-        "45",
+        &timeout_secs,
         "-X",
         "POST",
         &endpoint,
@@ -3783,18 +5884,26 @@ fn call_anthropic_api(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    let cancel_guard = AiCancelGuard::register();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+    cancel_guard.attach_pid(child.id());
+    if cancel_guard.is_cancelled() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("AI request cancelled by user.".to_string());
+    }
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
-        stdin
-            .write_all(body_str.as_bytes())
-            .map_err(|e| format!("Failed to write request body: {e}"))?;
+        let _ = stdin.write_all(body_str.as_bytes());
     }
     let output = child
         .wait_with_output()
         .map_err(|e| format!("Failed to read Anthropic response: {e}"))?;
+    if cancel_guard.is_cancelled() {
+        return Err("AI request cancelled by user.".to_string());
+    }
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!("Anthropic request failed: {stderr}"));
@@ -3838,53 +5947,101 @@ fn strip_ansi_codes(s: &str) -> String {
     out
 }
 
-fn active_ai_cancels() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>> {
+struct AiCancelEntry {
+    cancelled: std::sync::atomic::AtomicBool,
+    pid: std::sync::atomic::AtomicU32,
+}
+
+fn active_ai_cancels() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<AiCancelEntry>>> {
     static MAP: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<AiCancelEntry>>>,
     > = std::sync::OnceLock::new();
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 struct AiCancelGuard {
     id: u64,
-    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    entry: std::sync::Arc<AiCancelEntry>,
 }
 
 impl AiCancelGuard {
     fn register() -> Self {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let entry = std::sync::Arc::new(AiCancelEntry {
+            cancelled: AtomicBool::new(false),
+            pid: AtomicU32::new(0),
+        });
         if let Ok(mut map) = active_ai_cancels().lock() {
-            map.insert(id, std::sync::Arc::clone(&flag));
+            map.insert(id, std::sync::Arc::clone(&entry));
         }
-        Self { id, flag }
+        Self { id, entry }
+    }
+
+    fn attach_pid(&self, pid: u32) {
+        self.entry.pid.store(pid, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn is_cancelled(&self) -> bool {
-        self.flag.load(std::sync::atomic::Ordering::Relaxed)
+        self.entry.cancelled.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
 impl Drop for AiCancelGuard {
     fn drop(&mut self) {
+        self.entry.pid.store(0, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut map) = active_ai_cancels().lock() {
             map.remove(&self.id);
         }
     }
 }
 
+fn kill_single_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("taskkill");
+        hide_windows_console(&mut cmd);
+        let _ = cmd
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 pub fn cancel_active_ai_cli() -> usize {
     use std::sync::atomic::Ordering;
     let mut count = 0usize;
+    let mut pids = Vec::new();
     if let Ok(map) = active_ai_cancels().lock() {
-        for flag in map.values() {
-            flag.store(true, Ordering::Relaxed);
+        for entry in map.values() {
+            entry.cancelled.store(true, Ordering::Relaxed);
+            let pid = entry.pid.load(Ordering::Relaxed);
+            if pid != 0 {
+                pids.push(pid);
+            }
             count += 1;
         }
     }
-    logger::info("ai-cli", format!("CANCEL requested active_tasks={count}"));
+    for pid in &pids {
+        kill_single_pid(*pid);
+    }
+    logger::info(
+        "ai-cli",
+        format!("CANCEL requested active_tasks={count} killed_pids={pids:?}"),
+    );
     count
 }
 
@@ -5022,7 +7179,33 @@ mod tests {
             language: "zh".to_string(),
             custom_prompt: String::new(),
             cli_timeout_secs: secs,
+            reasoning_effort: None,
         }
+    }
+
+    #[test]
+    fn reasoning_effort_defaults_to_low_and_respects_overrides() {
+        let mut cfg = ai_config_with_timeout(None);
+        assert_eq!(cfg.effective_reasoning_effort(), Some("low"));
+        cfg.reasoning_effort = Some("none".to_string());
+        assert_eq!(cfg.effective_reasoning_effort(), Some("none"));
+        cfg.reasoning_effort = Some("high".to_string());
+        assert_eq!(cfg.effective_reasoning_effort(), Some("high"));
+        cfg.reasoning_effort = Some("default".to_string());
+        assert_eq!(cfg.effective_reasoning_effort(), None);
+
+        assert!(should_retry_without_reasoning_effort(
+            "AI API error: Unrecognized request argument supplied: reasoning_effort"
+        ));
+        assert!(should_retry_without_reasoning_effort(
+            "AI API error: Extra inputs are not permitted (extra_forbidden)"
+        ));
+        assert!(!should_retry_without_reasoning_effort(
+            "AI request cancelled by user."
+        ));
+        assert!(!should_retry_without_reasoning_effort(
+            "AI API error: rate limit exceeded"
+        ));
     }
 
     #[test]
@@ -5098,5 +7281,306 @@ mod tests {
             events.iter().any(|e| e.output_bytes > 0 || !e.chunk.is_empty()),
             "progress events should stream captured output, got: {events:?}"
         );
+    }
+
+    #[test]
+    fn compress_git_patch_filters_noise_and_preserves_code_files() {
+        let lock_lines = "+package = \"foo\"\n".repeat(400);
+        let raw = format!(
+            "diff --git a/Cargo.lock b/Cargo.lock\nindex 111..222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1,2 +1,400 @@\n{lock_lines}\
+             diff --git a/src/main.rs b/src/main.rs\nindex 333..444 100644\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n fn main() {{\n+    println!(\"hello\");\n }}\n"
+        );
+        let compressed = compress_git_patch(&raw, 4_000);
+        assert_eq!(compressed.omitted_noise_files, vec!["Cargo.lock"]);
+        assert!(compressed.text.contains("Cargo.lock"));
+        assert!(compressed.text.contains("println!(\"hello\")"));
+        assert!(!compressed.text.contains("index 333..444"));
+        assert!(compressed.raw_chars > compressed.text.chars().count());
+    }
+
+    #[test]
+    fn compress_git_patch_truncates_long_lines_and_balances_files() {
+        let long_line = format!("+{}", "x".repeat(500));
+        let raw = format!(
+            "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n{long_line}\n\
+             diff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1 +1 @@\n+export const ok = true;\n"
+        );
+        let compressed = compress_git_patch(&raw, 2_000);
+        assert!(compressed.text.contains("… (+"));
+        assert!(compressed.text.contains("export const ok = true;"));
+    }
+
+    #[test]
+    fn pack_diff_batches_splits_sections_within_limits() {
+        let sections = vec![
+            ("src/a.rs".to_string(), "a\n".repeat(2_000)),
+            ("src/b.rs".to_string(), "b\n".repeat(2_000)),
+            ("src/c.rs".to_string(), "c\n".repeat(2_000)),
+        ];
+        let batches = pack_diff_batches(&sections, 4_500, 4);
+        assert!(batches.len() >= 2 && batches.len() <= 4);
+    }
+
+    #[test]
+    fn resolve_and_refresh_pr_diff_base_fetches_latest_remote_target() {
+        let base = std::env::temp_dir().join(format!(
+            "gitmerged-test-pr-remote-fetch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let remote = base.join("remote.git");
+        let work_a = base.join("a");
+        let work_b = base.join("b");
+        fs::create_dir_all(&remote).unwrap();
+
+        run_git(remote.to_str().unwrap(), &["init", "--bare"]).unwrap();
+        run_git(
+            base.to_str().unwrap(),
+            &["clone", remote.to_str().unwrap(), work_a.to_str().unwrap()],
+        )
+        .unwrap();
+        let a = work_a.to_str().unwrap();
+        run_git(a, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(a, &["config", "user.name", "Test"]).unwrap();
+        fs::write(work_a.join("f.txt"), "v1\n").unwrap();
+        run_git(a, &["add", "f.txt"]).unwrap();
+        run_git(a, &["commit", "-m", "init"]).unwrap();
+        let main_branch = run_git(a, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        run_git(a, &["push", "-u", "origin", &main_branch]).unwrap();
+
+        // Clone B pushes a newer commit to remote main_branch while A's local + cached origin/main stay stale
+        run_git(
+            base.to_str().unwrap(),
+            &["clone", remote.to_str().unwrap(), work_b.to_str().unwrap()],
+        )
+        .unwrap();
+        let b = work_b.to_str().unwrap();
+        run_git(b, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(b, &["config", "user.name", "Test"]).unwrap();
+        fs::write(work_b.join("f.txt"), "v2\n").unwrap();
+        run_git(b, &["add", "f.txt"]).unwrap();
+        run_git(b, &["commit", "-m", "remote update"]).unwrap();
+        run_git(b, &["push", "origin", &main_branch]).unwrap();
+        let expected_remote_tip = run_git(b, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // In A, passing the stale local branch name should fetch and resolve to `origin/<main_branch>` at the new tip
+        let resolved = resolve_and_refresh_pr_diff_base(a, &main_branch, "zh", None);
+        assert_eq!(resolved, format!("origin/{main_branch}"));
+        let fetched_tip = run_git(a, &["rev-parse", &resolved]).unwrap().trim().to_string();
+        assert_eq!(fetched_tip, expected_remote_tip);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_pr_changes_excludes_squash_merged_commits_and_unrelated_target_commits() {
+        let base = std::env::temp_dir().join(format!(
+            "gitmerged-test-pr-squash-merge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let repo = base.to_str().unwrap();
+        run_git(repo, &["init"]).unwrap();
+        run_git(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(repo, &["config", "user.name", "Test"]).unwrap();
+
+        fs::write(base.join("base.txt"), "base\n").unwrap();
+        run_git(repo, &["add", "base.txt"]).unwrap();
+        run_git(repo, &["commit", "-m", "initial"]).unwrap();
+        let main_branch = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Create long-lived dev branch with an old feature commit
+        run_git(repo, &["checkout", "-b", "dev_meng"]).unwrap();
+        fs::write(base.join("old_feature.go"), "package old\n").unwrap();
+        run_git(repo, &["add", "old_feature.go"]).unwrap();
+        run_git(repo, &["commit", "-m", "feat: old feature"]).unwrap();
+
+        // Simulate Squash Merge of dev_meng into main + an unrelated teammate commit on main
+        run_git(repo, &["checkout", &main_branch]).unwrap();
+        fs::write(base.join("old_feature.go"), "package old\n").unwrap();
+        run_git(repo, &["add", "old_feature.go"]).unwrap();
+        run_git(repo, &["commit", "-m", "feat: old feature (squash #1)"]).unwrap();
+        fs::write(base.join("teammate.go"), "package team\n").unwrap();
+        run_git(repo, &["add", "teammate.go"]).unwrap();
+        run_git(repo, &["commit", "-m", "feat: teammate change"]).unwrap();
+
+        // Add 1 tiny new commit on dev_meng
+        run_git(repo, &["checkout", "dev_meng"]).unwrap();
+        fs::write(base.join("user.go"), "package api\n// token fix\n").unwrap();
+        run_git(repo, &["add", "user.go"]).unwrap();
+        run_git(repo, &["commit", "-m", "fix: token kick"]).unwrap();
+
+        let pr = collect_pr_changes(repo, &main_branch);
+        assert_eq!(pr.filtered_already_merged_files, 1);
+        assert!(pr.stat_raw.contains("user.go"), "stat should include new file: {}", pr.stat_raw);
+        assert!(!pr.stat_raw.contains("old_feature.go"), "stat must exclude squash-merged file: {}", pr.stat_raw);
+        assert!(!pr.stat_raw.contains("teammate.go"), "stat must exclude unrelated target file: {}", pr.stat_raw);
+        assert!(pr.commits_out.contains("fix: token kick"), "commits should include new commit: {}", pr.commits_out);
+        assert!(!pr.commits_out.contains("feat: old feature"), "commits should exclude squash-merged commit: {}", pr.commits_out);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_json_value_handles_fences_and_surrounding_prose() {
+        let raw_fenced = "Sure, here is the merged result:\n```json\n{\"resolvedCode\":\"foo()\\nbar()\",\"explanation\":\"kept both\"}\n```\nHope that helps!";
+        let val = extract_json_value(raw_fenced).expect("should parse fenced json");
+        assert_eq!(val["resolvedCode"].as_str(), Some("foo()\nbar()"));
+        assert_eq!(val["explanation"].as_str(), Some("kept both"));
+
+        let raw_prose_array = "Analysis done.\n[{\"id\":18,\"resolvedCode\":\"if ok { return }\",\"explanation\":\"merged\"}]\nEnd.";
+        let parsed = parse_batch_conflict_resolutions(raw_prose_array, &[18, 19]).expect("should parse array");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, 18);
+        assert_eq!(parsed[0].resolved_code, "if ok { return }");
+
+        let raw_wrapped = "{\"resolutions\":[{\"id\":\"#19\",\"resolved_code\":\"x := 1\",\"explanation\":\"remote\"}]}";
+        let parsed2 = parse_batch_conflict_resolutions(raw_wrapped, &[18, 19]).expect("should parse wrapped");
+        assert_eq!(parsed2.len(), 1);
+        assert_eq!(parsed2[0].id, 19);
+        assert_eq!(parsed2[0].resolved_code, "x := 1");
+    }
+
+    #[test]
+    fn collect_merge_intent_context_reads_branches_and_commits() {
+        let base = std::env::temp_dir().join(format!(
+            "gitmerged-test-merge-intent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let repo = base.to_str().unwrap();
+        run_git(repo, &["init"]).unwrap();
+        run_git(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(repo, &["config", "user.name", "Test"]).unwrap();
+
+        fs::write(base.join("app.go"), "package main\nfunc run() {\n\tprintln(1)\n}\n").unwrap();
+        run_git(repo, &["add", "app.go"]).unwrap();
+        run_git(repo, &["commit", "-m", "init app"]).unwrap();
+        let main_branch = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        run_git(repo, &["checkout", "-b", "feat/local"]).unwrap();
+        fs::write(base.join("app.go"), "package main\nfunc run() {\n\tprintln(2)\n}\n").unwrap();
+        run_git(repo, &["add", "app.go"]).unwrap();
+        run_git(repo, &["commit", "-m", "feat: local change"]).unwrap();
+
+        run_git(repo, &["checkout", &main_branch]).unwrap();
+        fs::write(base.join("app.go"), "package main\nfunc run() {\n\tprintln(3)\n}\n").unwrap();
+        run_git(repo, &["add", "app.go"]).unwrap();
+        run_git(repo, &["commit", "-m", "fix: remote change"]).unwrap();
+
+        run_git(repo, &["checkout", "feat/local"]).unwrap();
+        let _ = run_git(repo, &["merge", &main_branch]); // expected conflict
+
+        let ctx = collect_merge_intent_context(repo, "app.go");
+        assert!(ctx.contains("feat/local"), "ctx should mention branch: {ctx}");
+        assert!(ctx.contains("feat: local change"), "ctx should include ours commit: {ctx}");
+        assert!(ctx.contains("fix: remote change"), "ctx should include theirs commit: {ctx}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn execute_readonly_repo_tool_reads_searches_and_blocks_traversal() {
+        let base = std::env::temp_dir().join(format!(
+            "gitmerged-test-ro-tools-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let repo = base.to_str().unwrap();
+        run_git(repo, &["init"]).unwrap();
+        run_git(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        run_git(repo, &["config", "user.name", "Test"]).unwrap();
+
+        fs::write(base.join("types.go"), "package model\n\ntype User struct {\n\tID string\n}\n").unwrap();
+        run_git(repo, &["add", "types.go"]).unwrap();
+        run_git(repo, &["commit", "-m", "feat: add User struct"]).unwrap();
+
+        let lines_out = execute_readonly_repo_tool(
+            repo,
+            "read_file_lines",
+            &serde_json::json!({ "path": "types.go", "start_line": 3, "end_line": 5 }),
+        );
+        assert!(lines_out.contains("3: type User struct {"), "unexpected read output: {lines_out}");
+
+        let traversal_out = execute_readonly_repo_tool(
+            repo,
+            "read_file_lines",
+            &serde_json::json!({ "path": "../../../etc/passwd" }),
+        );
+        assert!(traversal_out.contains("Error"), "traversal must be rejected: {traversal_out}");
+
+        let grep_out = execute_readonly_repo_tool(
+            repo,
+            "search_symbol",
+            &serde_json::json!({ "query": "type User struct" }),
+        );
+        assert!(grep_out.contains("types.go:3:"), "unexpected grep output: {grep_out}");
+
+        let log_out = execute_readonly_repo_tool(
+            repo,
+            "git_log_file",
+            &serde_json::json!({ "path": "types.go", "limit": 3 }),
+        );
+        assert!(log_out.contains("feat: add User struct"), "unexpected log output: {log_out}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rdm_skill_prompt_is_compact_for_commit_and_skipped_for_review() {
+        let base = std::env::temp_dir().join(format!(
+            "gitmerged-test-rdm-compact-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let skill_root = base.join("rdm-skills-plus");
+        fs::create_dir_all(skill_root.join("scripts")).unwrap();
+        fs::create_dir_all(skill_root.join("skills")).unwrap();
+        let skill_md = skill_root.join("SKILL.md");
+        fs::write(&skill_md, "# Huge RDM Bundle\n".repeat(300)).unwrap();
+        fs::write(skill_root.join("scripts").join("rdm_api.py"), "# stub\n").unwrap();
+        fs::write(
+            skill_root.join("skills").join("rdm-commit-code.md"),
+            "# Huge CLI manual\n是否确认提交？(y/yc/n/c)\n".repeat(100),
+        )
+        .unwrap();
+
+        let paths = vec![skill_md.to_string_lossy().to_string()];
+        let commit_block = build_commit_skill_instructions_block(&paths);
+        assert!(commit_block.len() < 1200, "commit block should be compact, got {} bytes", commit_block.len());
+        assert!(commit_block.contains("RELEVANTS: #<identifier>"));
+        assert!(!commit_block.contains("y/yc/n/c"));
+
+        let review_block = build_review_skill_instructions_block(&paths);
+        assert!(review_block.is_empty(), "rdm workflow bundle should be skipped in code review");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

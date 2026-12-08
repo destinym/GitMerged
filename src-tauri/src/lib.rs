@@ -9,7 +9,8 @@ use tauri::Emitter;
 
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
-    abort_merge, abort_rebase, ai_generate_pr, ai_resolve_conflict, ai_review_changes,
+    abort_merge, abort_rebase, ai_generate_pr, ai_resolve_conflict, ai_resolve_conflicts_batch,
+    ai_review_changes,
     ai_submit_pr_via_skill,
     build_create_pr_url, cancel_active_ai_cli, checkout_branch, cherry_pick_commit, commit_changes, compare_branches, compare_commits,
     complete_merge, continue_rebase, create_branch, create_tag, delete_branch, delete_tag,
@@ -21,8 +22,9 @@ use git::{
     read_three_stages, rebase_branch, rename_branch, reset_to_commit, revert_commit,
     revert_working_hunk, run_interactive_rebase, run_skill, run_skill_in_terminal, save_and_stage,
     stash_apply,
-    stash_drop, stash_save, test_ai_connection, AiCommitConfig, AiCommitGenResult,
-    AiConflictResolution, AiProgress, BlameLine, BranchCompareData,
+    stash_drop, stash_save, test_ai_connection, AiBatchConflictItem, AiCommitConfig,
+    AiCommitGenResult, AiConflictHunkInput, AiConflictResolution, AiProgress, BlameLine,
+    BranchCompareData,
     ChangedFile, CommitEntry, CommitResult, DetectedCli, MergeResult, RebasePlanItem, ReflogEntry,
     RepoInfo, SkillEntry, SkillPrSubmitResult, StashEntry, TagEntry, WorkingChangeEntry, WorktreeEntry,
 };
@@ -527,22 +529,60 @@ async fn generate_ai_commit_cmd(
 
 #[tauri::command]
 async fn ai_resolve_conflict_cmd(
+    repo_path: Option<String>,
     file_path: String,
-    base_text: String,
-    ours_text: String,
-    theirs_text: String,
+    file_header: Option<String>,
+    hunk: AiConflictHunkInput,
+    user_instruction: Option<String>,
+    previous_ai_code: Option<String>,
+    deep_mode: Option<bool>,
     config: AiCommitConfig,
     progress: Channel<AiProgress>,
 ) -> Result<AiConflictResolution, String> {
+    let deep = deep_mode.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let mut on_progress = |p: &AiProgress| {
             let _ = progress.send(p.clone());
         };
         ai_resolve_conflict(
+            repo_path.as_deref(),
             &file_path,
-            &base_text,
-            &ours_text,
-            &theirs_text,
+            file_header.as_deref(),
+            &hunk,
+            user_instruction.as_deref(),
+            previous_ai_code.as_deref(),
+            deep,
+            &config,
+            Some(&mut on_progress),
+        )
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn ai_resolve_conflicts_batch_cmd(
+    repo_path: Option<String>,
+    file_path: String,
+    file_header: Option<String>,
+    hunks: Vec<AiConflictHunkInput>,
+    user_instruction: Option<String>,
+    deep_mode: Option<bool>,
+    config: AiCommitConfig,
+    progress: Channel<AiProgress>,
+) -> Result<Vec<AiBatchConflictItem>, String> {
+    let deep = deep_mode.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut on_progress = |p: &AiProgress| {
+            let _ = progress.send(p.clone());
+        };
+        ai_resolve_conflicts_batch(
+            repo_path.as_deref(),
+            &file_path,
+            file_header.as_deref(),
+            &hunks,
+            user_instruction.as_deref(),
+            deep,
             &config,
             Some(&mut on_progress),
         )
@@ -580,7 +620,16 @@ async fn ai_generate_pr_cmd(
     progress: Channel<AiProgress>,
 ) -> Result<String, String> {
     let skills = skill_paths.unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
+    logger::info(
+        "cmd",
+        format!(
+            "ai_generate_pr_cmd repo_path={repo_path} target={target_branch} provider={} model={} skills={}",
+            config.provider,
+            config.model,
+            skills.len()
+        ),
+    );
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let mut on_progress = |p: &AiProgress| {
             let _ = progress.send(p.clone());
         };
@@ -594,7 +643,11 @@ async fn ai_generate_pr_cmd(
         )
     })
     .await
-    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(|e| format!("Task join error: {e}"))?;
+    if let Err(ref e) = res {
+        logger::error("cmd", format!("ai_generate_pr_cmd failed: {e}"));
+    }
+    res
 }
 
 #[tauri::command]
@@ -1000,6 +1053,7 @@ pub fn run() {
             worktree_list_cmd,
             generate_ai_commit_cmd,
             ai_resolve_conflict_cmd,
+            ai_resolve_conflicts_batch_cmd,
             ai_review_changes_cmd,
             ai_generate_pr_cmd,
             ai_submit_pr_via_skill_cmd,
