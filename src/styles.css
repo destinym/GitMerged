@@ -1497,6 +1497,10 @@ body,
 .status-toast {
   color: var(--text-muted);
   font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 280px;
 }
 
 .status-toast.is-ready {

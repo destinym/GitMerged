@@ -24,6 +24,12 @@ interface AiProgressPanelProps {
   onClear?: () => void;
 }
 
+function formatProgressSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export function AiProgressPanel({
   progress,
   label,
@@ -129,7 +135,7 @@ export function AiProgressPanel({
         )}
         {progress.outputBytes > 0 && (
           <span className="ai-progress-bytes">
-            · {t("ai.progressReceived", { n: progress.outputBytes })}
+            · {t("ai.progressReceived", { size: formatProgressSize(progress.outputBytes) })}
           </span>
         )}
         <div className="ai-progress-actions">

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  Wand2,
   ChevronUp,
   ChevronDown,
   ChevronsRight,
@@ -190,41 +189,124 @@ interface PendingConfirm {
   onConfirm: () => void;
 }
 
-function extractFileHeader(text: string, maxLines = 40, maxChars = 2400): string {
+function extractFileHeader(text: string, maxLines = 30, maxChars = 1500): string {
   if (!text) return "";
   const lines = text.split("\n").slice(0, maxLines);
   const joined = lines.join("\n");
   return joined.length > maxChars ? joined.slice(0, maxChars) : joined;
 }
 
+/**
+ * Build a virtual merged snapshot where all unresolved non-conflicting hunks
+ * (`oursOnly`, `theirsOnly`, `bothSame`) are pre-applied so AI sees consistent
+ * surrounding code instead of stale `BASE` lines even if the user hasn't clicked Magic Wand yet.
+ */
+function buildAiContextSnapshot(
+  data: ThreeWayMergeData,
+  choices: Record<number, HunkChoice>,
+  aiTexts: Record<number, string>
+): {
+  lines: string[];
+  fileHeader: string;
+  resultRanges: Map<number, ResultRange>;
+  unresolvedConflictRanges: Array<{ id: number; start: number; endRaw: number }>;
+} {
+  const virtualChoices: Record<number, HunkChoice> = { ...choices };
+  for (const h of data.hunks) {
+    if ((virtualChoices[h.id] ?? "unresolved") !== "unresolved") continue;
+    if (h.kind === "oursOnly" || h.kind === "bothSame") {
+      virtualChoices[h.id] = "ours";
+    } else if (h.kind === "theirsOnly") {
+      virtualChoices[h.id] = "theirs";
+    }
+  }
+  const { text, resultRanges } = buildResultFromChoices(
+    data.base,
+    data.hunks,
+    virtualChoices,
+    aiTexts
+  );
+  const lines = text.length === 0 ? [] : text.split("\n");
+  const unresolvedConflictRanges = data.hunks
+    .filter((h) => h.kind === "conflict" && (virtualChoices[h.id] ?? "unresolved") === "unresolved")
+    .map((h) => {
+      const r = resultRanges.get(h.id);
+      return r ? { id: h.id, start: r.start, endRaw: r.endRaw } : null;
+    })
+    .filter((x): x is { id: number; start: number; endRaw: number } => x !== null);
+
+  return {
+    lines,
+    fileHeader: extractFileHeader(text),
+    resultRanges,
+    unresolvedConflictRanges,
+  };
+}
+
 function buildConflictHunkInput(
   hunk: MergeHunk,
-  resultLines: string[],
-  resultRanges: Map<number, ResultRange>,
-  windowLines: number
-): AiConflictHunkInput {
-  const range = resultRanges.get(hunk.id);
+  snapshot: ReturnType<typeof buildAiContextSnapshot>,
+  windowLines: number,
+  minBeforeLine = 0
+): { input: AiConflictHunkInput; afterEndLine: number } {
+  const range = snapshot.resultRanges.get(hunk.id);
   let contextBefore = "";
   let contextAfter = "";
   let startLine = hunk.oursStart + 1;
+  let afterEndLine = 0;
 
   if (range) {
-    const beforeStart = Math.max(0, range.start - windowLines);
-    const afterEnd = Math.min(resultLines.length, range.endRaw + windowLines);
-    contextBefore = resultLines.slice(beforeStart, range.start).join("\n");
-    contextAfter = resultLines.slice(range.endRaw, afterEnd).join("\n");
+    // Clamp context window so it never bleeds into another unresolved conflict hunk's stale BASE
+    // and never duplicates lines already emitted by a previous hunk in batch mode.
+    let beforeStart = Math.max(0, range.start - windowLines, minBeforeLine);
+    let afterEnd = Math.min(snapshot.lines.length, range.endRaw + windowLines);
+
+    for (const other of snapshot.unresolvedConflictRanges) {
+      if (other.id === hunk.id) continue;
+      if (other.endRaw <= range.start && other.endRaw > beforeStart) {
+        beforeStart = other.endRaw;
+      }
+      if (other.start >= range.endRaw && other.start < afterEnd) {
+        afterEnd = other.start;
+      }
+    }
+
+    contextBefore = snapshot.lines.slice(beforeStart, range.start).join("\n");
+    contextAfter = snapshot.lines.slice(range.endRaw, afterEnd).join("\n");
     startLine = range.start + 1;
+    afterEndLine = afterEnd;
   }
 
   return {
-    id: hunk.id,
-    baseText: hunk.baseText,
-    oursText: hunk.oursText,
-    theirsText: hunk.theirsText,
-    contextBefore,
-    contextAfter,
-    startLine,
+    input: {
+      id: hunk.id,
+      baseText: hunk.baseText,
+      oursText: hunk.oursText,
+      theirsText: hunk.theirsText,
+      contextBefore,
+      contextAfter,
+      startLine,
+    },
+    afterEndLine,
   };
+}
+
+interface MergeDraftSnapshot {
+  signature: string;
+  choices: Record<number, HunkChoice>;
+  aiTexts: Record<number, string>;
+  aiExplanations: Record<number, string>;
+  manualText: string | null;
+}
+
+const mergeDraftCache = new Map<string, MergeDraftSnapshot>();
+
+function getMergeDraftKey(repoPath: string | undefined, filePath: string): string {
+  return `${repoPath ?? ""}::${filePath}`;
+}
+
+function getMergeDataSignature(data: ThreeWayMergeData): string {
+  return `${data.hunks.length}:${data.base.length}:${data.ours.length}:${data.theirs.length}`;
 }
 
 export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: MergeWorkspaceProps) {
@@ -248,27 +330,69 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
   const [confirmSaveOpen, setConfirmSaveOpen] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const aiProgress = useAiProgress();
+  const [draftOwnerKey, setDraftOwnerKey] = useState<string>("");
 
   useEffect(() => {
-    const initial: Record<number, HunkChoice> = {};
-    for (const h of data.hunks) {
-      initial[h.id] = "unresolved";
+    const key = getMergeDraftKey(repoPath, data.filePath);
+    const sig = getMergeDataSignature(data);
+    const cached = mergeDraftCache.get(key);
+
+    if (cached && cached.signature === sig) {
+      const firstUnresolved =
+        data.hunks.find(
+          (h) => h.kind === "conflict" && (cached.choices[h.id] ?? "unresolved") === "unresolved"
+        ) ??
+        data.hunks.find((h) => h.kind === "conflict") ??
+        data.hunks[0] ??
+        null;
+      setChoices(cached.choices);
+      setAiTexts(cached.aiTexts);
+      setAiExplanations(cached.aiExplanations);
+      setManualText(cached.manualText);
+      setActiveHunkId(firstUnresolved?.id ?? null);
+      setJumpToken(firstUnresolved ? 1 : 0);
+    } else {
+      const initial: Record<number, HunkChoice> = {};
+      for (const h of data.hunks) {
+        if (h.kind === "oursOnly" || h.kind === "bothSame") {
+          initial[h.id] = "ours";
+        } else if (h.kind === "theirsOnly") {
+          initial[h.id] = "theirs";
+        } else {
+          initial[h.id] = "unresolved";
+        }
+      }
+      const firstTarget = data.hunks.find((h) => h.kind === "conflict") ?? data.hunks[0] ?? null;
+      setChoices(initial);
+      setAiTexts({});
+      setAiExplanations({});
+      setManualText(null);
+      setActiveHunkId(firstTarget?.id ?? null);
+      setJumpToken(firstTarget ? 1 : 0);
     }
-    const firstTarget = data.hunks.find((h) => h.kind === "conflict") ?? data.hunks[0] ?? null;
-    setChoices(initial);
-    setAiTexts({});
-    setAiExplanations({});
+
+    setDraftOwnerKey(key);
     setAiBatchProgress(null);
     setRefinePrompt("");
-    setManualText(null);
-    setActiveHunkId(firstTarget?.id ?? null);
-    setJumpToken(firstTarget ? 1 : 0);
     setScrollTop(0);
     setStatusMsg(null);
     setShowBase(false);
     setConfirmSaveOpen(false);
     setPendingConfirm(null);
-  }, [data]);
+  }, [data, repoPath]);
+
+  useEffect(() => {
+    const key = getMergeDraftKey(repoPath, data.filePath);
+    if (draftOwnerKey !== key) return;
+    if (Object.keys(choices).length === 0 && manualText === null) return;
+    mergeDraftCache.set(key, {
+      signature: getMergeDataSignature(data),
+      choices,
+      aiTexts,
+      aiExplanations,
+      manualText,
+    });
+  }, [repoPath, data, draftOwnerKey, choices, aiTexts, aiExplanations, manualText]);
 
   const { text: computedText, resultRanges } = useMemo(
     () => buildResultFromChoices(data.base, data.hunks, choices, aiTexts),
@@ -352,13 +476,12 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
       setStatusMsg(t("ai.resolvingConflict"));
       const progressChannel = aiProgress.start();
       try {
-        const resultLines = computedText.length === 0 ? [] : computedText.split("\n");
-        const fileHeader = extractFileHeader(computedText);
-        const hunkInput = buildConflictHunkInput(hunk, resultLines, resultRanges, 45);
+        const snapshot = buildAiContextSnapshot(data, choices, aiTexts);
+        const { input: hunkInput } = buildConflictHunkInput(hunk, snapshot, 25);
         const res = await invoke<AiConflictResolution>("ai_resolve_conflict_cmd", {
           repoPath: repoPath ?? null,
           filePath: data.filePath,
-          fileHeader: fileHeader || null,
+          fileHeader: snapshot.fileHeader || null,
           hunk: hunkInput,
           userInstruction: instruction || null,
           previousAiCode: instruction ? prevCode : null,
@@ -412,16 +535,24 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
       setStatusMsg(t("merge.aiResolvingBatch", { total: targets.length }));
       const progressChannel = aiProgress.start();
       try {
-        const resultLines = computedText.length === 0 ? [] : computedText.split("\n");
-        const fileHeader = extractFileHeader(computedText);
-        const windowLines = targets.length > 4 ? 25 : 35;
-        const hunkInputs = targets.map((h) =>
-          buildConflictHunkInput(h, resultLines, resultRanges, windowLines)
-        );
+        const snapshot = buildAiContextSnapshot(data, choices, aiTexts);
+        const windowLines = targets.length > 4 ? 12 : 16;
+        let minBeforeLine = 0;
+        const hunkInputs: AiConflictHunkInput[] = [];
+        for (const h of targets) {
+          const { input, afterEndLine } = buildConflictHunkInput(
+            h,
+            snapshot,
+            windowLines,
+            minBeforeLine
+          );
+          hunkInputs.push(input);
+          minBeforeLine = Math.max(minBeforeLine, afterEndLine);
+        }
         const items = await invoke<AiBatchConflictItem[]>("ai_resolve_conflicts_batch_cmd", {
           repoPath: repoPath ?? null,
           filePath: data.filePath,
-          fileHeader: fileHeader || null,
+          fileHeader: snapshot.fileHeader || null,
           hunks: hunkInputs,
           userInstruction: instruction || null,
           deepMode,
@@ -465,25 +596,6 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
         setAiResolvingId(null);
         setAiBatchProgress(null);
       }
-    });
-  };
-
-  const resolveSimpleConflicts = () => {
-    guardManualEdit(() => {
-      setManualText(null);
-      setChoices((prev) => {
-        const next = { ...prev };
-        for (const h of data.hunks) {
-          if ((next[h.id] ?? "unresolved") !== "unresolved") continue;
-          if (h.kind === "oursOnly" || h.kind === "bothSame") {
-            next[h.id] = "ours";
-          } else if (h.kind === "theirsOnly") {
-            next[h.id] = "theirs";
-          }
-        }
-        return next;
-      });
-      setStatusMsg(t("merge.msgResolvedSimple"));
     });
   };
 
@@ -540,6 +652,7 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
     setSaving(true);
     try {
       await onSave(contentToSave, stage);
+      mergeDraftCache.delete(getMergeDraftKey(repoPath, data.filePath));
       setStatusMsg(stage ? t("merge.msgSavedStaged") : t("merge.msgSaved"));
     } catch (e) {
       setStatusMsg(t("merge.msgSaveFailed", { error: String(e) }));
@@ -841,26 +954,20 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
           <span className={`badge ${unresolvedCount === 0 ? "badge-ok" : "badge-warn"}`}>
             {unresolvedCount === 0
               ? t("merge.allResolved")
-              : t("merge.pending", { pending: unresolvedCount, total: data.hunks.length })}
+              : unresolvedConflictCount > 0 && simpleCount === 0
+                ? t("merge.conflictsLeft", { conflicts: unresolvedConflictCount })
+                : t("merge.pending", { pending: unresolvedCount, total: data.hunks.length })}
           </span>
           {statusMsg ? (
-            <span className="status-toast">{statusMsg}</span>
+            <span className="status-toast" title={statusMsg}>
+              {statusMsg}
+            </span>
           ) : unresolvedCount === 0 && data.hunks.length > 0 ? (
             <span className="status-toast is-ready">{t("merge.readyToSave")}</span>
           ) : null}
         </div>
 
         <div className="toolbar-actions">
-          <button
-            className="btn btn-magic"
-            onClick={resolveSimpleConflicts}
-            disabled={simpleCount === 0}
-            title={t("merge.resolveSimpleHint")}
-          >
-            <Wand2 size={14} />
-            {t("merge.resolveSimple", { count: simpleCount })}
-          </button>
-
           {unresolvedConflictCount > 1 && (
             <button
               className="btn btn-ai"
@@ -1157,7 +1264,9 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
                 : null
             }
             onScroll={setScrollTop}
-            onChange={setManualText}
+            onChange={(nextText) =>
+              setManualText(nextText === computedText ? null : nextText)
+            }
           />
         </div>
 

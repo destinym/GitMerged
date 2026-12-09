@@ -312,6 +312,7 @@ export function CodePane({
   const lastFilePathRef = useRef<string>(filePath);
   const savedScrollTopRef = useRef<number>(0);
   const isSyncingScroll = useRef(false);
+  const isExternalDocSync = useRef(false);
   const syncRafRef = useRef<number | null>(null);
   const lastReportedScrollTopRef = useRef<number | null>(null);
   const valueRef = useRef(value);
@@ -438,7 +439,7 @@ export function CodePane({
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap]),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          if (update.docChanged && !isExternalDocSync.current) {
             onChangeRef.current?.(update.state.doc.toString());
           }
         })
@@ -505,9 +506,14 @@ export function CodePane({
     if (!view) return;
     const current = view.state.doc.toString();
     if (current !== value) {
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: value },
-      });
+      isExternalDocSync.current = true;
+      try {
+        view.dispatch({
+          changes: { from: 0, to: current.length, insert: value },
+        });
+      } finally {
+        isExternalDocSync.current = false;
+      }
     }
   }, [value]);
 

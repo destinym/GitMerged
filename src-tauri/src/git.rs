@@ -2452,6 +2452,75 @@ fn parse_commit_gen_json(raw: &str) -> Option<AiCommitGenResult> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillTaskKind {
+    Commit,
+    Review,
+    PrGenerate,
+    PrSubmit,
+}
+
+impl SkillTaskKind {
+    fn label(self) -> &'static str {
+        match self {
+            SkillTaskKind::Commit => "Commit",
+            SkillTaskKind::Review => "Review",
+            SkillTaskKind::PrGenerate => "PrGenerate",
+            SkillTaskKind::PrSubmit => "PrSubmit",
+        }
+    }
+
+    fn l2_char_budget(self) -> usize {
+        match self {
+            SkillTaskKind::Commit => 2200,
+            SkillTaskKind::Review => 3000,
+            SkillTaskKind::PrGenerate => 3500,
+            SkillTaskKind::PrSubmit => 6000,
+        }
+    }
+}
+
+struct SkillL1Meta {
+    path: std::path::PathBuf,
+    name: String,
+    description: String,
+    file_name_lower: String,
+}
+
+/// Level 1 (Metadata): read only the leading ~2KB of a skill file to extract frontmatter
+/// (`name` + `description`) without loading the full skill body.
+fn read_skill_metadata_l1(path: &Path) -> Option<SkillL1Meta> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 2048];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let head = String::from_utf8_lossy(&buf);
+
+    let file_name_lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let fallback_name = if file_name_lower == "skill.md" {
+        path.parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill")
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill")
+    };
+    let (name, description) = parse_skill_frontmatter(&head, fallback_name);
+    Some(SkillL1Meta {
+        path: path.to_path_buf(),
+        name,
+        description,
+        file_name_lower,
+    })
+}
+
 fn is_rdm_skills_bundle(dir_path: Option<&Path>, fallback_name: &str) -> bool {
     if fallback_name.to_lowercase().contains("rdm-skills") {
         return true;
@@ -2461,46 +2530,199 @@ fn is_rdm_skills_bundle(dir_path: Option<&Path>, fallback_name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn build_review_skill_instructions_block(skill_paths: &[String]) -> String {
-    let mut seen = HashSet::new();
-    let mut blocks = Vec::new();
-    for raw in skill_paths {
-        let p = raw.trim();
-        if p.is_empty() || !seen.insert(p.to_string()) {
-            continue;
+/// Level 1 routing: decide whether a skill (or sub-skill) is relevant to `task`
+/// based solely on its L1 metadata (`name`, `description`, filename).
+fn skill_matches_task(task: SkillTaskKind, meta: &SkillL1Meta) -> bool {
+    let hay = format!(
+        "{} {} {}",
+        meta.file_name_lower,
+        meta.name.to_lowercase(),
+        meta.description.to_lowercase()
+    );
+    match task {
+        SkillTaskKind::Commit => {
+            const KWS: &[&str] = &[
+                "commit",
+                "提交代码",
+                "生成commit",
+                "生成 commit",
+                "conventional",
+                "changelog",
+            ];
+            KWS.iter().any(|k| hay.contains(k))
         }
-        let path_obj = Path::new(p);
-        let dir_path = path_obj.parent();
-        let fallback_name = dir_path
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("skill");
-        // Skip RDM task/commit/PR workflow bundles during code review — they contain ~18KB of
-        // API tables and CLI procedures unrelated to code review and slow down reasoning models.
-        if is_rdm_skills_bundle(dir_path, fallback_name) {
-            continue;
+        SkillTaskKind::Review => {
+            const KWS: &[&str] = &[
+                "review",
+                "审查",
+                "代码检查",
+                "lint",
+                "audit",
+                "security",
+                "安全",
+                "规范",
+                "style",
+                "quality",
+                "best-practice",
+                "best practice",
+                "coding",
+                "check",
+            ];
+            KWS.iter().any(|k| hay.contains(k))
         }
-        let Ok(content) = fs::read_to_string(p) else {
-            continue;
-        };
-        let skill_dir = dir_path
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
-        blocks.push(format!(
-            "=== Agent Skill: {skill_name} ===\n\
-             Skill Directory: {skill_dir}\n\
-             Skill File: {p}\n\n\
-             {}",
-            truncate_str_chars(content.trim(), 4000)
-        ));
+        SkillTaskKind::PrGenerate | SkillTaskKind::PrSubmit => {
+            const KWS: &[&str] = &[
+                "create-pr",
+                "pull-request",
+                "pull request",
+                "-pr.md",
+                "pr.md",
+                "merge request",
+                "创建pr",
+                "提交pr",
+                "发pr",
+                "open pr",
+                " pr ",
+            ];
+            KWS.iter().any(|k| hay.contains(k))
+        }
     }
-    blocks.join("\n\n")
 }
 
-fn build_commit_skill_instructions_block(skill_paths: &[String]) -> String {
+fn strip_yaml_frontmatter(content: &str) -> &str {
+    let trimmed = content.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = rest.find("\n---") {
+            let after = &rest[end_idx + 4..];
+            return after.trim_start_matches(['\r', '\n']);
+        }
+    }
+    content
+}
+
+fn is_terminal_execution_heading(heading_lower: &str) -> bool {
+    const PRUNE_KWS: &[&str] = &[
+        "自动更新检查",
+        "auto-update",
+        "供确认",
+        "确认后执行",
+        "执行提交",
+        "异步刷新缓存",
+        "refresh-cache",
+        "临时文件",
+        "步骤 1：",
+        "步骤 1:",
+        "步骤 3：",
+        "步骤 3:",
+        "步骤 4：",
+        "步骤 4:",
+        "步骤 5：",
+        "步骤 5:",
+        "步骤 13",
+        "步骤 14",
+        "步骤 15",
+        "完成",
+    ];
+    PRUNE_KWS.iter().any(|k| heading_lower.contains(k))
+}
+
+/// Level 2 host-aware pruning: for pure text-generation tasks (`Commit`, `Review`, `PrGenerate`),
+/// strip YAML frontmatter, prune terminal-agent execution sections (interactive menus, push/cache
+/// scripts), and drop verbose shell code blocks so reasoning models don't burn tokens reconciling
+/// conflicting CLI workflows.
+fn prune_skill_markdown_for_host(content: &str, task: SkillTaskKind) -> String {
+    let body = strip_yaml_frontmatter(content).trim();
+    if task == SkillTaskKind::PrSubmit {
+        return truncate_str_chars(body, task.l2_char_budget());
+    }
+
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut skip_section_level: Option<usize> = None;
+    let mut in_fence = false;
+    let mut skip_shell_fence = false;
+
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("```") {
+            if !in_fence {
+                in_fence = true;
+                let lang = trimmed.trim_start_matches('`').trim().to_lowercase();
+                skip_shell_fence = matches!(lang.as_str(), "bash" | "sh" | "zsh" | "powershell" | "ps1" | "cmd");
+            } else {
+                in_fence = false;
+                if skip_shell_fence {
+                    skip_shell_fence = false;
+                    continue;
+                }
+            }
+            if skip_section_level.is_none() && !skip_shell_fence {
+                kept_lines.push(line);
+            }
+            continue;
+        }
+
+        if in_fence {
+            if skip_section_level.is_none() && !skip_shell_fence {
+                kept_lines.push(line);
+            }
+            continue;
+        }
+
+        // Check Markdown heading level (## or ###)
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|&c| c == '#').count();
+            if level >= 2 && trimmed[level..].starts_with(' ') {
+                let heading_lower = trimmed[level..].trim().to_lowercase();
+                if is_terminal_execution_heading(&heading_lower) {
+                    skip_section_level = Some(level);
+                    continue;
+                } else if let Some(skip_lvl) = skip_section_level {
+                    if level <= skip_lvl {
+                        skip_section_level = None;
+                    }
+                }
+            }
+        }
+
+        if skip_section_level.is_none() {
+            kept_lines.push(line);
+        }
+    }
+
+    // Collapse consecutive blank lines
+    let mut compact: Vec<&str> = Vec::with_capacity(kept_lines.len());
+    let mut prev_blank = false;
+    for l in kept_lines {
+        let is_blank = l.trim().is_empty();
+        if is_blank && prev_blank {
+            continue;
+        }
+        compact.push(l);
+        prev_blank = is_blank;
+    }
+
+    truncate_str_chars(compact.join("\n").trim(), task.l2_char_budget())
+}
+
+/// 3-Level Progressive Disclosure Skill Loader:
+/// - **L1 (Metadata & Routing)**: Reads only frontmatter (`name`, `description`) of each skill and
+///   any `skills/*.md` sub-skills; skips skills irrelevant to `task` (0 body bytes loaded).
+/// - **L2 (Task-Scoped Distillation)**: Loads only matched skill/sub-skill bodies, prunes terminal
+///   execution boilerplate for text-generation tasks, and enforces per-task token budgets.
+/// - **L3 (On-Demand Resource Pointers)**: Only exposes `Skill Directory` / `Skill File` paths when
+///   `include_l3_paths` is true (CLI agent or `PrSubmit`), never inlining `scripts/` or `references/`.
+fn load_skills_progressive(
+    task: SkillTaskKind,
+    skill_paths: &[String],
+    include_l3_paths: bool,
+) -> String {
     let mut seen = HashSet::new();
-    let mut blocks = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut loaded_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut raw_bytes_total = 0usize;
+
     for raw in skill_paths {
         let p = raw.trim();
         if p.is_empty() || !seen.insert(p.to_string()) {
@@ -2511,18 +2733,59 @@ fn build_commit_skill_instructions_block(skill_paths: &[String]) -> String {
         let skill_dir = dir_path
             .map(|d| d.to_string_lossy().to_string())
             .unwrap_or_default();
-        let fallback_name = dir_path
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("skill");
 
-        // For rdm-skills-plus, GitMerged already prefetches RDM tasks via `prepare-commit`
-        // and handles confirmation UI + git commit/push natively. Injecting the full ~8KB
-        // terminal agent guide causes reasoning models to waste thousands of thinking tokens
-        // reconciling conflicting CLI instructions (e.g. y/yc/n/c menus, shell scripts).
-        if is_rdm_skills_bundle(dir_path, fallback_name) {
+        // L1: read root skill metadata first
+        let Some(root_meta) = read_skill_metadata_l1(path_obj) else {
+            continue;
+        };
+
+        // L1: check if this is a multi-skill bundle with `skills/*.md`
+        let mut sub_metas: Vec<SkillL1Meta> = Vec::new();
+        if let Some(d) = dir_path {
+            if let Ok(entries) = fs::read_dir(d.join("skills")) {
+                let mut sub_paths: Vec<std::path::PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|fp| {
+                        fp.is_file()
+                            && fp
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("md"))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                sub_paths.sort();
+                for sp in sub_paths {
+                    if let Some(m) = read_skill_metadata_l1(&sp) {
+                        sub_metas.push(m);
+                    }
+                }
+            }
+        }
+
+        // L1 routing: pick matching sub-skill(s) for bundles, or match root skill directly
+        let matched_target: Option<SkillL1Meta> = if !sub_metas.is_empty() {
+            sub_metas
+                .into_iter()
+                .find(|m| skill_matches_task(task, m))
+        } else if skill_matches_task(task, &root_meta) || task == SkillTaskKind::PrSubmit {
+            Some(root_meta)
+        } else {
+            None
+        };
+
+        let Some(target) = matched_target else {
+            skipped_count += 1;
+            continue;
+        };
+
+        // L2: Fast distilled path for rdm-skills-plus Commit (GitMerged prefetches tasks & runs git)
+        if task == SkillTaskKind::Commit && is_rdm_skills_bundle(dir_path, &target.name) {
+            if let Ok(meta) = fs::metadata(&target.path) {
+                raw_bytes_total += meta.len() as usize;
+            }
             blocks.push(
-                "=== Agent Skill: rdm-commit-code (Compact Rules for GitMerged) ===\n\
+                "=== Agent Skill: rdm-commit-code (Progressive L2 Compact Spec) ===\n\
                  - Commit types: feat, fix, refactor, perf, docs, chore, test.\n\
                  - Subject format: `<type>: <concise action + target>` (no extra `(scope)` unless needed); optional short bullet body for multi-part changes.\n\
                  - Task association is REQUIRED: match the best task from `Pre-fetched RDM Tasks` (or `Last Commit Task ID` if present); if none clearly matches or multiple candidates are ambiguous, return the `needs_input` JSON so the user can choose.\n\
@@ -2531,47 +2794,56 @@ fn build_commit_skill_instructions_block(skill_paths: &[String]) -> String {
                    - `CLOSES: #<identifier>` (ONLY when the user explicitly asks to close the task; do NOT add by default; never modify RDM status)."
                     .to_string(),
             );
+            loaded_count += 1;
             continue;
         }
 
-        // If this is a multi-skill bundle with a dedicated commit sub-skill under `skills/`,
-        // inline it directly for faster, cleaner prompts.
-        let commit_subskill = dir_path.and_then(|d| {
-            let sub_dir = d.join("skills");
-            let entries = fs::read_dir(&sub_dir).ok()?;
-            let mut candidates: Vec<std::path::PathBuf> = entries
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|fp| {
-                    fp.is_file()
-                        && fp
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| {
-                                let lower = n.to_lowercase();
-                                lower.ends_with(".md") && lower.contains("commit")
-                            })
-                            .unwrap_or(false)
-                })
-                .collect();
-            candidates.sort();
-            candidates.into_iter().next()
-        });
-
-        let target_path = commit_subskill.as_deref().unwrap_or(path_obj);
-        let Ok(content) = fs::read_to_string(target_path) else {
+        // L2: Load & prune matched skill body
+        let Ok(content) = fs::read_to_string(&target.path) else {
             continue;
         };
-        let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
-        blocks.push(format!(
-            "=== Agent Skill: {skill_name} ===\n\
-             Skill Directory: {skill_dir}\n\
-             Skill File: {}\n\n\
-             {}",
-            target_path.to_string_lossy(),
-            truncate_str_chars(content.trim(), 4000)
-        ));
+        raw_bytes_total += content.len();
+        let distilled = prune_skill_markdown_for_host(&content, task);
+        if distilled.is_empty() {
+            skipped_count += 1;
+            continue;
+        }
+
+        // L3: Only attach filesystem/script pointers when running a CLI agent or executing PR submission
+        let block = if include_l3_paths || task == SkillTaskKind::PrSubmit {
+            format!(
+                "=== Agent Skill: {} ===\n\
+                 Skill Directory: {skill_dir}\n\
+                 Skill File: {}\n\n\
+                 {distilled}",
+                target.name,
+                target.path.to_string_lossy()
+            )
+        } else {
+            format!(
+                "=== Agent Skill: {} ===\n\n{distilled}",
+                target.name
+            )
+        };
+        blocks.push(block);
+        loaded_count += 1;
     }
-    blocks.join("\n\n")
+
+    let joined = blocks.join("\n\n");
+    if !skill_paths.is_empty() {
+        logger::info(
+            "skill-pd",
+            format!(
+                "task={} loaded={} skipped={} raw_bytes={} out_bytes={}",
+                task.label(),
+                loaded_count,
+                skipped_count,
+                raw_bytes_total,
+                joined.len()
+            ),
+        );
+    }
+    joined
 }
 
 fn prefetch_rdm_commit_context(repo_path: &str, skill_paths: &[String]) -> Option<String> {
@@ -2631,8 +2903,9 @@ pub fn generate_ai_commit_message(
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<AiCommitGenResult, String> {
     let diff_text = collect_diff_for_ai(repo_path, files)?;
+    let is_cli = config.provider == "cli";
     let skill_block = if !skill_paths.is_empty() {
-        build_commit_skill_instructions_block(skill_paths)
+        load_skills_progressive(SkillTaskKind::Commit, skill_paths, is_cli)
     } else {
         String::new()
     };
@@ -2998,7 +3271,7 @@ fn format_hunk_context_block(hunk: &AiConflictHunkInput) -> String {
     if !hunk.context_before.trim().is_empty() {
         sections.push(format!(
             "--- CONTEXT BEFORE (read-only, do NOT repeat in resolvedCode) ---\n{}",
-            truncate_str_chars(&hunk.context_before, 2600)
+            truncate_str_chars(&hunk.context_before, 1400)
         ));
     }
 
@@ -3009,7 +3282,7 @@ fn format_hunk_context_block(hunk: &AiConflictHunkInput) -> String {
     if !hunk.context_after.trim().is_empty() {
         sections.push(format!(
             "--- CONTEXT AFTER (read-only, do NOT repeat in resolvedCode) ---\n{}",
-            truncate_str_chars(&hunk.context_after, 2600)
+            truncate_str_chars(&hunk.context_after, 1400)
         ));
     }
 
@@ -3678,7 +3951,7 @@ pub fn ai_resolve_conflict(
     if let Some(hdr) = file_header.map(str::trim).filter(|s| !s.is_empty()) {
         user_sections.push(format!(
             "=== FILE HEADER / IMPORTS (read-only) ===\n{}",
-            truncate_str_chars(hdr, 2500)
+            truncate_str_chars(hdr, 1500)
         ));
     }
     user_sections.push(format_hunk_context_block(hunk));
@@ -3784,7 +4057,7 @@ pub fn ai_resolve_conflicts_batch(
     if let Some(hdr) = file_header.map(str::trim).filter(|s| !s.is_empty()) {
         user_sections.push(format!(
             "=== FILE HEADER / IMPORTS (read-only) ===\n{}",
-            truncate_str_chars(hdr, 2500)
+            truncate_str_chars(hdr, 1500)
         ));
     }
     for h in hunks {
@@ -3809,8 +4082,9 @@ pub fn ai_review_changes(
     progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
     let diff_text = collect_diff_for_ai(repo_path, files)?;
+    let is_cli = config.provider == "cli";
     let skill_block = if !skill_paths.is_empty() {
-        build_review_skill_instructions_block(skill_paths)
+        load_skills_progressive(SkillTaskKind::Review, skill_paths, is_cli)
     } else {
         String::new()
     };
@@ -3855,69 +4129,6 @@ pub fn ai_review_changes(
         progress,
     )?;
     Ok(raw.trim().to_string())
-}
-
-fn build_pr_skill_instructions_block(skill_paths: &[String]) -> String {
-    let mut seen = HashSet::new();
-    let mut blocks = Vec::new();
-    for raw in skill_paths {
-        let p = raw.trim();
-        if p.is_empty() || !seen.insert(p.to_string()) {
-            continue;
-        }
-        let path_obj = Path::new(p);
-        let dir_path = path_obj.parent();
-        let skill_dir = dir_path
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        // If this is a multi-skill bundle (e.g. rdm-skills-plus/SKILL.md) with a dedicated
-        // PR sub-skill under `skills/`, inline the PR sub-skill directly so the model does not
-        // waste round-trips reading it or running unrelated bundle instructions.
-        let pr_subskill = dir_path.and_then(|d| {
-            let sub_dir = d.join("skills");
-            let entries = fs::read_dir(&sub_dir).ok()?;
-            let mut candidates: Vec<std::path::PathBuf> = entries
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|fp| {
-                    fp.is_file()
-                        && fp
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| {
-                                let lower = n.to_lowercase();
-                                lower.ends_with(".md")
-                                    && (lower.contains("create-pr")
-                                        || lower.contains("pull-request")
-                                        || lower.ends_with("-pr.md")
-                                        || lower == "pr.md")
-                            })
-                            .unwrap_or(false)
-                })
-                .collect();
-            candidates.sort();
-            candidates.into_iter().next()
-        });
-
-        let target_path = pr_subskill.as_deref().unwrap_or(path_obj);
-        let Ok(content) = fs::read_to_string(target_path) else {
-            continue;
-        };
-        let fallback_name = dir_path
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("skill");
-        let (skill_name, _) = parse_skill_frontmatter(&content, fallback_name);
-        blocks.push(format!(
-            "=== Agent PR Skill: {skill_name} ===\n\
-             Skill Directory: {skill_dir}\n\
-             Skill File: {}\n\n\
-             {}",
-            target_path.to_string_lossy(),
-            content.trim()
-        ));
-    }
-    blocks.join("\n\n")
 }
 
 fn clean_ai_pr_output(raw: &str) -> String {
@@ -4528,8 +4739,9 @@ pub fn ai_generate_pr(
         };
         resolve_and_refresh_pr_diff_base(repo_path, target_branch, &config.language, fetch_progress)
     };
+    let is_cli = config.provider == "cli";
     let skill_block = if !skill_paths.is_empty() {
-        build_pr_skill_instructions_block(skill_paths)
+        load_skills_progressive(SkillTaskKind::PrGenerate, skill_paths, is_cli)
     } else {
         String::new()
     };
@@ -4832,7 +5044,7 @@ pub fn ai_submit_pr_via_skill(
         );
     }
 
-    let skill_block = build_pr_skill_instructions_block(&[skill_path.to_string()]);
+    let skill_block = load_skills_progressive(SkillTaskKind::PrSubmit, &[skill_path.to_string()], true);
     if skill_block.is_empty() {
         let _ = fs::remove_file(&desc_path);
         return Err(format!("Failed to load Agent Skill at `{skill_path}`."));
@@ -4891,7 +5103,20 @@ fn parse_skill_frontmatter(content: &str, fallback_name: &str) -> (String, Strin
     if let Some(rest) = trimmed.strip_prefix("---") {
         if let Some(end_idx) = rest.find("\n---") {
             let yaml = &rest[..end_idx];
+            let mut in_desc_block = false;
+            let mut desc_lines: Vec<String> = Vec::new();
             for line in yaml.lines() {
+                if in_desc_block {
+                    if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            desc_lines.push(t.to_string());
+                        }
+                        continue;
+                    } else {
+                        in_desc_block = false;
+                    }
+                }
                 let l = line.trim();
                 if let Some(val) = l.strip_prefix("name:") {
                     let v = val.trim().trim_matches('"').trim_matches('\'');
@@ -4900,10 +5125,16 @@ fn parse_skill_frontmatter(content: &str, fallback_name: &str) -> (String, Strin
                     }
                 } else if let Some(val) = l.strip_prefix("description:") {
                     let v = val.trim().trim_matches('"').trim_matches('\'');
-                    if !v.is_empty() {
+                    if matches!(v, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
+                        in_desc_block = true;
+                        desc_lines.clear();
+                    } else if !v.is_empty() {
                         description = v.to_string();
                     }
                 }
+            }
+            if !desc_lines.is_empty() {
+                description = desc_lines.join(" ");
             }
         }
     }
@@ -7573,13 +7804,75 @@ mod tests {
         .unwrap();
 
         let paths = vec![skill_md.to_string_lossy().to_string()];
-        let commit_block = build_commit_skill_instructions_block(&paths);
+        let commit_block = load_skills_progressive(SkillTaskKind::Commit, &paths, false);
         assert!(commit_block.len() < 1200, "commit block should be compact, got {} bytes", commit_block.len());
         assert!(commit_block.contains("RELEVANTS: #<identifier>"));
         assert!(!commit_block.contains("y/yc/n/c"));
 
-        let review_block = build_review_skill_instructions_block(&paths);
+        let review_block = load_skills_progressive(SkillTaskKind::Review, &paths, false);
         assert!(review_block.is_empty(), "rdm workflow bundle should be skipped in code review");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn progressive_disclosure_routes_l1_prunes_l2_and_gates_l3_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "gitmerged-test-skill-pd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // 1) A multiline frontmatter Code Review skill
+        let review_dir = base.join("rust-review");
+        fs::create_dir_all(&review_dir).unwrap();
+        let review_md = review_dir.join("SKILL.md");
+        fs::write(
+            &review_md,
+            "---\nname: rust-review\ndescription: |\n  Rust 代码审查与安全规范检查\n---\n\
+             ## 自动更新检查\n```bash\ngit pull\n```\n\
+             ## Review Rules\n- Avoid unwrap() in production code\n```bash\ncargo clippy\n```\n",
+        )
+        .unwrap();
+
+        // 2) An unrelated billing skill
+        let billing_dir = base.join("arkcli-billing");
+        fs::create_dir_all(&billing_dir).unwrap();
+        let billing_md = billing_dir.join("SKILL.md");
+        fs::write(
+            &billing_md,
+            "---\nname: arkcli-billing\ndescription: 查询火山引擎账单明细\n---\n## Billing\nHuge billing docs",
+        )
+        .unwrap();
+
+        // Verify multiline YAML frontmatter parsing
+        let meta = read_skill_metadata_l1(&review_md).expect("should read L1");
+        assert_eq!(meta.name, "rust-review");
+        assert!(meta.description.contains("代码审查"));
+
+        let all_paths = vec![
+            review_md.to_string_lossy().to_string(),
+            billing_md.to_string_lossy().to_string(),
+        ];
+
+        // Review task: loads rust-review, skips arkcli-billing, prunes auto-update & bash block, omits L3 paths for HTTP
+        let http_review = load_skills_progressive(SkillTaskKind::Review, &all_paths, false);
+        assert!(http_review.contains("Avoid unwrap()"), "should keep review rule: {http_review}");
+        assert!(!http_review.contains("Huge billing docs"), "should skip unrelated skill");
+        assert!(!http_review.contains("git pull"), "should prune auto-update section");
+        assert!(!http_review.contains("cargo clippy"), "should prune bash fence in HTTP review");
+        assert!(!http_review.contains("Skill Directory:"), "should omit L3 paths for HTTP");
+
+        // CLI mode includes L3 paths
+        let cli_review = load_skills_progressive(SkillTaskKind::Review, &all_paths, true);
+        assert!(cli_review.contains("Skill Directory:"), "should include L3 paths for CLI");
+
+        // Commit task: neither rust-review nor arkcli-billing matches Commit
+        let commit_out = load_skills_progressive(SkillTaskKind::Commit, &all_paths, false);
+        assert!(commit_out.is_empty(), "unrelated skills must not load in Commit: {commit_out}");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -334,7 +334,7 @@ const zhCN = {
   "ai.cliCommand": "本地 CLI 命令（从 stdin 读入提示词并输出 commit）",
   "ai.cliTimeout": "CLI 超时时间（秒）",
   "ai.cliTimeoutHint": "CLI 生成较慢时可调大（10–1800 秒，默认 600）",
-  "ai.progressReceived": "已接收 {n} 字符",
+  "ai.progressReceived": "已接收 {size}",
   "ai.progressTrace": "AI 交互过程",
   "ai.progressWaiting": "等待 AI 输出...",
   "ai.progressExpand": "展开",
@@ -469,6 +469,7 @@ const zhCN = {
   // 3-Way Merge Workspace
   "merge.allResolved": "已全部解决",
   "merge.pending": "待解决 {pending} / {total}",
+  "merge.conflictsLeft": "剩 {conflicts} 处冲突",
   "merge.resolveSimple": "一键解决无冲突 ({count})",
   "merge.resolveSimpleHint": "自动应用所有无冲突改动（JetBrains 魔棒）",
   "merge.prevChange": "上一处改动",
@@ -868,7 +869,7 @@ const en: Record<TranslationKey, string> = {
   "ai.cliCommand": "Local CLI Command (reads prompt from stdin, prints commit)",
   "ai.cliTimeout": "CLI Timeout (seconds)",
   "ai.cliTimeoutHint": "Increase if your CLI is slow (10-1800s, default 600)",
-  "ai.progressReceived": "{n} chars received",
+  "ai.progressReceived": "{size} received",
   "ai.progressTrace": "AI Trace",
   "ai.progressWaiting": "Waiting for AI output...",
   "ai.progressExpand": "Expand",
@@ -1003,6 +1004,7 @@ const en: Record<TranslationKey, string> = {
   // 3-Way Merge Workspace
   "merge.allResolved": "All resolved",
   "merge.pending": "{pending} / {total} pending",
+  "merge.conflictsLeft": "{conflicts} conflict(s) left",
   "merge.resolveSimple": "Resolve Simple ({count})",
   "merge.resolveSimpleHint": "Resolve non-conflicting changes automatically (JetBrains Magic Wand)",
   "merge.prevChange": "Previous change",

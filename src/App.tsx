@@ -2485,13 +2485,22 @@ export function App() {
                 />
               )}
 
-              {activeTab === "merge" && mergeData && (
-                <MergeWorkspace
-                  repoPath={repo?.path}
-                  data={mergeData}
-                  onSave={handleSaveConflict}
-                  onOpenAiSettings={openGlobalAiSettings}
-                />
+              {mergeData && (
+                <div
+                  style={{
+                    display: activeTab === "merge" ? "flex" : "none",
+                    flex: 1,
+                    minHeight: 0,
+                    minWidth: 0,
+                  }}
+                >
+                  <MergeWorkspace
+                    repoPath={repo?.path}
+                    data={mergeData}
+                    onSave={handleSaveConflict}
+                    onOpenAiSettings={openGlobalAiSettings}
+                  />
+                </div>
               )}
             </div>
           </>
