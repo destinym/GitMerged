@@ -12,7 +12,7 @@ use git::{
     abort_merge, abort_rebase, ai_generate_pr, ai_resolve_conflict, ai_resolve_conflicts_batch,
     ai_review_changes,
     ai_submit_pr_via_skill,
-    build_create_pr_url, cancel_active_ai_cli, checkout_branch, cherry_pick_commit, commit_changes, compare_branches, compare_commits,
+    build_create_pr_url, cancel_active_ai_cli, check_pr_sync_status, checkout_branch, cherry_pick_commit, commit_changes, compare_branches, compare_commits,
     complete_merge, continue_rebase, create_branch, create_tag, delete_branch, delete_tag,
     discard_file_changes, discover_skills, detect_local_ai_clis, fetch_repo,
     generate_ai_commit_message, get_branch_file_diff, get_commit_file_diff, get_commit_files,
@@ -22,10 +22,10 @@ use git::{
     read_three_stages, rebase_branch, rename_branch, reset_to_commit, revert_commit,
     revert_working_hunk, run_interactive_rebase, run_skill, run_skill_in_terminal, save_and_stage,
     stash_apply,
-    stash_drop, stash_save, test_ai_connection, AiBatchConflictItem, AiCommitConfig,
+    stash_drop, stash_save, sync_pr_branch, test_ai_connection, AiBatchConflictItem, AiCommitConfig,
     AiCommitGenResult, AiConflictHunkInput, AiConflictResolution, AiProgress, BlameLine,
     BranchCompareData,
-    ChangedFile, CommitEntry, CommitResult, DetectedCli, MergeResult, RebasePlanItem, ReflogEntry,
+    ChangedFile, CommitEntry, CommitResult, DetectedCli, MergeResult, PrSyncStatus, RebasePlanItem, ReflogEntry,
     RepoInfo, SkillEntry, SkillPrSubmitResult, StashEntry, TagEntry, WorkingChangeEntry, WorktreeEntry,
 };
 
@@ -611,6 +611,38 @@ async fn ai_review_changes_cmd(
 }
 
 #[tauri::command]
+async fn check_pr_sync_status_cmd(
+    repo_path: String,
+    target_branch: String,
+) -> Result<PrSyncStatus, String> {
+    logger::info(
+        "cmd",
+        format!("check_pr_sync_status_cmd repo_path={repo_path} target={target_branch}"),
+    );
+    tauri::async_runtime::spawn_blocking(move || check_pr_sync_status(&repo_path, &target_branch))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn sync_pr_branch_cmd(
+    repo_path: String,
+    target_branch: String,
+) -> Result<MergeResult, String> {
+    logger::info(
+        "cmd",
+        format!("sync_pr_branch_cmd repo_path={repo_path} target={target_branch}"),
+    );
+    let res = tauri::async_runtime::spawn_blocking(move || sync_pr_branch(&repo_path, &target_branch))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?;
+    if let Err(ref e) = res {
+        logger::error("cmd", format!("sync_pr_branch_cmd failed: {e}"));
+    }
+    res
+}
+
+#[tauri::command]
 async fn ai_generate_pr_cmd(
     repo_path: String,
     target_branch: String,
@@ -1055,6 +1087,8 @@ pub fn run() {
             ai_resolve_conflict_cmd,
             ai_resolve_conflicts_batch_cmd,
             ai_review_changes_cmd,
+            check_pr_sync_status_cmd,
+            sync_pr_branch_cmd,
             ai_generate_pr_cmd,
             ai_submit_pr_via_skill_cmd,
             discover_skills_cmd,

@@ -12,7 +12,7 @@ import {
   Zap,
   ExternalLink,
 } from "lucide-react";
-import type { BranchCompareData, ChangedFile, TwoWayDiffData } from "../types";
+import type { BranchCompareData, ChangedFile, MergeResult, PrSyncStatus, TwoWayDiffData } from "../types";
 import { DiffViewer } from "./DiffViewer";
 import { AiProgressPanel } from "./AiProgressPanel";
 import { useAiProgress } from "../hooks/useAiProgress";
@@ -32,6 +32,7 @@ import {
   supportsSkills,
 } from "./AiSettingsModal";
 import { AiOutputModal, SkillRunnerModal, resolvePrSkillPath } from "./SkillRunnerModal";
+import { PrSyncGuardModal } from "./PrSyncGuardModal";
 import { ResizeHandle, usePersistedSize } from "./ResizeHandle";
 import { useI18n } from "../i18n";
 
@@ -42,6 +43,7 @@ interface BranchCompareViewProps {
   mergingTarget: string | null;
   refreshToken: number;
   onMerge: (targetBranch: string) => Promise<void>;
+  onMergeResult?: (result: MergeResult) => Promise<void>;
   onOpenAiSettings?: (notice?: string) => void;
 }
 
@@ -52,6 +54,7 @@ export function BranchCompareView({
   mergingTarget,
   refreshToken,
   onMerge,
+  onMergeResult,
   onOpenAiSettings,
 }: BranchCompareViewProps) {
   const { t } = useI18n();
@@ -64,6 +67,10 @@ export function BranchCompareView({
   const [fileViewMode, setFileViewMode] = useState<FileViewMode>(loadFileViewMode);
   const [historyFile, setHistoryFile] = useState<string | null>(null);
   const [generatingPr, setGeneratingPr] = useState(false);
+  const [checkingPrSync, setCheckingPrSync] = useState(false);
+  const [prSyncGuard, setPrSyncGuard] = useState<PrSyncStatus | null>(null);
+  const [prSyncUpdating, setPrSyncUpdating] = useState(false);
+  const [prSyncError, setPrSyncError] = useState<string | null>(null);
   const [prOutput, setPrOutput] = useState<string | null>(null);
   const [prError, setPrError] = useState<string | null>(null);
   const [skillModalOpen, setSkillModalOpen] = useState(false);
@@ -78,8 +85,8 @@ export function BranchCompareView({
     return () => window.removeEventListener(AI_CONFIG_CHANGED_EVENT, sync);
   }, []);
 
-  const handleGeneratePr = async () => {
-    if (generatingPr) return;
+  const handleGeneratePr = async (skipSyncCheck = false) => {
+    if (generatingPr || checkingPrSync) return;
     const cfg = loadAiConfig();
     if (!isAiConfigured(cfg)) {
       if (onOpenAiSettings) {
@@ -88,6 +95,25 @@ export function BranchCompareView({
         setError(t("ai.notConfigured"));
       }
       return;
+    }
+    if (!skipSyncCheck) {
+      setCheckingPrSync(true);
+      setError(null);
+      try {
+        const status = await invoke<PrSyncStatus>("check_pr_sync_status_cmd", {
+          repoPath,
+          targetBranch,
+        });
+        if (status.needsUpdate) {
+          setPrSyncError(null);
+          setPrSyncGuard(status);
+          return;
+        }
+      } catch (e) {
+        console.warn("check_pr_sync_status_cmd failed:", e);
+      } finally {
+        setCheckingPrSync(false);
+      }
     }
     const seq = ++prGenSeqRef.current;
     setError(null);
@@ -123,6 +149,29 @@ export function BranchCompareView({
         aiProgress.stop();
         setGeneratingPr(false);
       }
+    }
+  };
+
+  const handleConfirmPrSyncUpdate = async () => {
+    if (!prSyncGuard || prSyncUpdating) return;
+    setPrSyncUpdating(true);
+    setPrSyncError(null);
+    try {
+      const result = await invoke<MergeResult>("sync_pr_branch_cmd", {
+        repoPath,
+        targetBranch: prSyncGuard.targetBranch,
+      });
+      if (onMergeResult) {
+        await onMergeResult(result);
+      }
+      setPrSyncGuard(null);
+      if (result.status !== "conflicts") {
+        void handleGeneratePr(true);
+      }
+    } catch (e) {
+      setPrSyncError(String(e));
+    } finally {
+      setPrSyncUpdating(false);
     }
   };
 
@@ -393,6 +442,24 @@ export function BranchCompareView({
           repoPath={repoPath}
           filePath={historyFile}
           onClose={() => setHistoryFile(null)}
+        />
+      )}
+
+      {prSyncGuard && (
+        <PrSyncGuardModal
+          status={prSyncGuard}
+          updating={prSyncUpdating}
+          error={prSyncError}
+          onUpdate={() => void handleConfirmPrSyncUpdate()}
+          onContinueAnyway={() => {
+            setPrSyncGuard(null);
+            setPrSyncError(null);
+            void handleGeneratePr(true);
+          }}
+          onClose={() => {
+            setPrSyncGuard(null);
+            setPrSyncError(null);
+          }}
         />
       )}
 

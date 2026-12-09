@@ -40,6 +40,7 @@ import type {
   BranchEntry,
   CommitResult,
   MergeResult,
+  PrSyncStatus,
   RepoInfo,
   ThreeWayMergeData,
 } from "./types";
@@ -51,6 +52,7 @@ import { CommitView } from "./components/CommitView";
 import { StashTagsPanel } from "./components/StashTagsPanel";
 import { WorktreesPanel } from "./components/WorktreesPanel";
 import { AiOutputModal, SkillRunnerModal, resolvePrSkillPath } from "./components/SkillRunnerModal";
+import { PrSyncGuardModal } from "./components/PrSyncGuardModal";
 import { UpdateModal, runUpdateCheck, type UpdateModalState } from "./components/UpdateModal";
 import { useAiProgress } from "./hooks/useAiProgress";
 import {
@@ -152,6 +154,51 @@ function getPrTargetBranches(repo: RepoInfo | null): string[] {
 function getDefaultPrTargetBranch(repo: RepoInfo | null): string {
   const candidates = getPrTargetBranches(repo);
   return candidates[0] ?? "";
+}
+
+const PR_TARGET_STORAGE_KEY = "gitmerged.prTargetBranchMap.v1";
+
+function loadPrTargetMap(): Record<string, string> {
+  try {
+    const raw = storeGet(PR_TARGET_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadSavedPrTarget(repo: RepoInfo | null, candidates: string[]): string | null {
+  if (!repo || candidates.length === 0) return null;
+  const map = loadPrTargetMap();
+  const branchKey = `${repo.path}::${repo.branch}`;
+  const byBranch = map[branchKey];
+  if (byBranch && candidates.includes(byBranch)) return byBranch;
+  const byRepo = map[repo.path];
+  if (byRepo && candidates.includes(byRepo)) return byRepo;
+  return null;
+}
+
+function savePrTarget(repoPath: string, currentBranch: string, targetBranch: string): void {
+  if (!repoPath || !targetBranch) return;
+  try {
+    const map = loadPrTargetMap();
+    if (currentBranch) {
+      map[`${repoPath}::${currentBranch}`] = targetBranch;
+    }
+    map[repoPath] = targetBranch;
+    // Cap stored entries to avoid unbounded growth
+    const keys = Object.keys(map);
+    if (keys.length > 200) {
+      for (const k of keys.slice(0, keys.length - 200)) {
+        delete map[k];
+      }
+    }
+    storeSet(PR_TARGET_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function hasRemoteStateChanged(prev: RepoInfo, next: RepoInfo): boolean {
@@ -342,6 +389,10 @@ export function App() {
   const [prBranchQuery, setPrBranchQuery] = useState("");
   const [prOpenFolders, setPrOpenFolders] = useState<Set<string>>(() => new Set());
   const [generatingPr, setGeneratingPr] = useState(false);
+  const [checkingPrSync, setCheckingPrSync] = useState(false);
+  const [prSyncGuard, setPrSyncGuard] = useState<PrSyncStatus | null>(null);
+  const [prSyncUpdating, setPrSyncUpdating] = useState(false);
+  const [prSyncError, setPrSyncError] = useState<string | null>(null);
   const [prOutput, setPrOutput] = useState<string | null>(null);
   const [prError, setPrError] = useState<string | null>(null);
   const [prOutputTarget, setPrOutputTarget] = useState<string>("");
@@ -571,6 +622,7 @@ export function App() {
           style={{ paddingLeft: `${8 + depth * 14}px` }}
           onClick={() => {
             setPrTargetBranch(b.name);
+            if (repo) savePrTarget(repo.path, repo.branch, b.name);
             setPrTargetPickerOpen(false);
             setPrBranchQuery("");
           }}
@@ -589,6 +641,11 @@ export function App() {
       return;
     }
     const candidates = getPrTargetBranches(repo);
+    const saved = loadSavedPrTarget(repo, candidates);
+    if (saved) {
+      setPrTargetBranch(saved);
+      return;
+    }
     setPrTargetBranch((prev) =>
       prev && candidates.includes(prev) ? prev : (candidates[0] ?? "")
     );
@@ -1036,7 +1093,11 @@ export function App() {
           onClick: () => {
             setNotice(null);
             setNoticeAction(null);
-            setPrTargetBranch(defaultTarget);
+            const candidates = getPrTargetBranches(result.repo);
+            const saved = loadSavedPrTarget(result.repo, candidates);
+            setPrTargetBranch((prev) =>
+              saved ?? (prev && candidates.includes(prev) ? prev : defaultTarget)
+            );
             setPrMenuOpen(true);
           },
         });
@@ -1285,13 +1346,32 @@ export function App() {
   const prGenSeqRef = useRef(0);
   const mergeReviewSeqRef = useRef(0);
 
-  const handleQuickGeneratePr = async (targetBranch: string) => {
-    if (!repo || !targetBranch || generatingPr) return;
+  const handleQuickGeneratePr = async (targetBranch: string, skipSyncCheck = false) => {
+    if (!repo || !targetBranch || generatingPr || checkingPrSync) return;
     setPrMenuOpen(false);
     const cfg = loadAiConfig();
     if (!isAiConfigured(cfg)) {
       openGlobalAiSettings(t("ai.setupGuide"));
       return;
+    }
+    if (!skipSyncCheck) {
+      setCheckingPrSync(true);
+      setError(null);
+      try {
+        const status = await invoke<PrSyncStatus>("check_pr_sync_status_cmd", {
+          repoPath: repo.path,
+          targetBranch,
+        });
+        if (status.needsUpdate) {
+          setPrSyncError(null);
+          setPrSyncGuard(status);
+          return;
+        }
+      } catch (e) {
+        console.warn("check_pr_sync_status_cmd failed:", e);
+      } finally {
+        setCheckingPrSync(false);
+      }
     }
     const seq = ++prGenSeqRef.current;
     setError(null);
@@ -1329,6 +1409,28 @@ export function App() {
         prAiProgress.stop();
         setGeneratingPr(false);
       }
+    }
+  };
+
+  const handleConfirmPrSyncUpdate = async () => {
+    if (!repo || !prSyncGuard || prSyncUpdating) return;
+    const target = prSyncGuard.targetBranch;
+    setPrSyncUpdating(true);
+    setPrSyncError(null);
+    try {
+      const result = await invoke<MergeResult>("sync_pr_branch_cmd", {
+        repoPath: repo.path,
+        targetBranch: target,
+      });
+      await applyMergeResult(result);
+      setPrSyncGuard(null);
+      if (result.status !== "conflicts") {
+        void handleQuickGeneratePr(target, true);
+      }
+    } catch (e) {
+      setPrSyncError(String(e));
+    } finally {
+      setPrSyncUpdating(false);
     }
   };
 
@@ -2138,6 +2240,7 @@ export function App() {
                                 const picked = filteredPrTargetCandidates[0];
                                 if (picked) {
                                   setPrTargetBranch(picked);
+                                  if (repo) savePrTarget(repo.path, repo.branch, picked);
                                   setPrTargetPickerOpen(false);
                                   setPrBranchQuery("");
                                 }
@@ -2481,6 +2584,7 @@ export function App() {
                   mergingTarget={mergingTarget}
                   refreshToken={refreshToken}
                   onMerge={handleMergeBranch}
+                  onMergeResult={applyMergeResult}
                   onOpenAiSettings={openGlobalAiSettings}
                 />
               )}
@@ -2856,6 +2960,25 @@ export function App() {
             }
             setMergeReviewOutput(null);
             setMergeReviewError(null);
+          }}
+        />
+      )}
+
+      {prSyncGuard && (
+        <PrSyncGuardModal
+          status={prSyncGuard}
+          updating={prSyncUpdating}
+          error={prSyncError}
+          onUpdate={() => void handleConfirmPrSyncUpdate()}
+          onContinueAnyway={() => {
+            const target = prSyncGuard.targetBranch;
+            setPrSyncGuard(null);
+            setPrSyncError(null);
+            void handleQuickGeneratePr(target, true);
+          }}
+          onClose={() => {
+            setPrSyncGuard(null);
+            setPrSyncError(null);
           }}
         />
       )}

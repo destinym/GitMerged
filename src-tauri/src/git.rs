@@ -4465,17 +4465,23 @@ fn split_remote_tracking_ref(repo_path: &str, remote_ref: &str) -> Option<(Strin
         .map(|(r, b)| (r.to_string(), b.to_string()))
 }
 
-/// Resolve the PR diff base to the corresponding remote-tracking branch (e.g. `master` -> `origin/master`)
-/// and perform a fast single-branch `git fetch --no-tags` so PR diffs always compare against the latest
-/// remote target branch rather than a stale local or unfetched ref.
-/// Falls back gracefully if offline or if no matching remote branch exists.
-fn resolve_and_refresh_pr_diff_base(
-    repo_path: &str,
-    target_branch: &str,
-    language: &str,
-    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
-) -> String {
-    let remote_ref: Option<String> = if run_git(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrSyncStatus {
+    pub current_branch: String,
+    pub target_branch: String,
+    pub current_behind_upstream: usize,
+    pub current_remote_has_newer: bool,
+    pub target_behind_remote: usize,
+    pub target_remote_has_newer: bool,
+    pub current_behind_target: usize,
+    pub needs_update: bool,
+    pub remote_name: Option<String>,
+    pub target_remote_branch: Option<String>,
+}
+
+fn resolve_target_remote_ref(repo_path: &str, target_branch: &str) -> Option<String> {
+    if run_git(
         repo_path,
         &[
             "rev-parse",
@@ -4486,8 +4492,9 @@ fn resolve_and_refresh_pr_diff_base(
     )
     .is_ok()
     {
-        Some(target_branch.to_string())
-    } else if run_git(
+        return Some(target_branch.to_string());
+    }
+    if run_git(
         repo_path,
         &[
             "rev-parse",
@@ -4498,7 +4505,7 @@ fn resolve_and_refresh_pr_diff_base(
     )
     .is_ok()
     {
-        run_git(
+        return run_git(
             repo_path,
             &[
                 "rev-parse",
@@ -4518,82 +4525,302 @@ fn resolve_and_refresh_pr_diff_base(
             } else {
                 None
             }
-        })
-    } else {
-        None
-    };
+        });
+    }
+    None
+}
 
-    let Some(remote_ref) = remote_ref else {
-        return target_branch.to_string();
-    };
-
-    // Fast targeted fetch of ONLY the PR target branch (no tags, no other branches).
-    if let Some((remote, remote_branch)) = split_remote_tracking_ref(repo_path, &remote_ref) {
-        if let Some(cb) = progress.as_deref_mut() {
-            let msg = if language == "en" {
-                format!("[PR] Fetching latest `{remote_ref}` from remote...\n")
-            } else {
-                format!("[PR] 正在从远端同步最新 `{remote_ref}`...\n")
-            };
-            cb(&AiProgress {
-                elapsed_secs: 0,
-                output_bytes: 0,
-                chunk: msg,
-            });
+fn resolve_current_upstream_ref(repo_path: &str, current_branch: &str) -> Option<String> {
+    if current_branch == "HEAD" || current_branch.is_empty() {
+        return None;
+    }
+    run_git(
+        repo_path,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{u}",
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .or_else(|| {
+        let candidate = format!("origin/{current_branch}");
+        let full = format!("refs/remotes/{candidate}");
+        if run_git(repo_path, &["rev-parse", "--verify", "--quiet", &full]).is_ok() {
+            Some(candidate)
+        } else {
+            None
         }
-        let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
-        if let Err(e) = run_git(repo_path, &["fetch", "--no-tags", &remote, &refspec]) {
-            logger::warn(
-                "ai-pr",
-                format!("targeted fetch for `{remote_ref}` failed ({e}); using cached ref"),
-            );
+    })
+}
+
+fn ls_remote_head_shas(
+    repo_path: &str,
+    remote: &str,
+    branches: &[&str],
+) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if branches.is_empty() {
+        return map;
+    }
+    let mut args: Vec<String> = vec![
+        "ls-remote".to_string(),
+        "--heads".to_string(),
+        remote.to_string(),
+    ];
+    for b in branches {
+        let ref_name = format!("refs/heads/{b}");
+        if !args.contains(&ref_name) {
+            args.push(ref_name);
         }
     }
-
-    if remote_ref != target_branch {
-        let counts = run_git_optional(
-            repo_path,
-            &[
-                "rev-list",
-                "--left-right",
-                "--count",
-                &format!("{target_branch}...{remote_ref}"),
-            ],
-        );
-        let mut parts = counts.split_whitespace();
-        let _local_only = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let remote_only = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        logger::info(
-            "ai-pr",
-            format!(
-                "using remote target `{remote_ref}` instead of local `{target_branch}` (behind={remote_only})"
-            ),
-        );
-        if let Some(cb) = progress.as_deref_mut() {
-            let msg = if remote_only > 0 {
-                if language == "en" {
-                    format!(
-                        "[PR] Comparing against latest remote `{remote_ref}` (local `{target_branch}` is behind by {remote_only} commit(s)).\n"
-                    )
-                } else {
-                    format!(
-                        "[PR] 已基于远端最新 `{remote_ref}` 计算变更（本地 `{target_branch}` 落后 {remote_only} 个提交）。\n"
-                    )
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    if let Ok(out) = run_git(repo_path, &arg_refs) {
+        for line in out.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(sha), Some(full_ref)) = (parts.next(), parts.next()) {
+                if let Some(branch) = full_ref.strip_prefix("refs/heads/") {
+                    map.insert(branch.to_string(), sha.to_string());
                 }
-            } else if language == "en" {
-                format!("[PR] Comparing against remote `{remote_ref}`.\n")
-            } else {
-                format!("[PR] 已基于远端 `{remote_ref}` 计算变更。\n")
-            };
-            cb(&AiProgress {
-                elapsed_secs: 0,
-                output_bytes: 0,
-                chunk: msg,
-            });
+            }
+        }
+    }
+    map
+}
+
+fn is_commit_ancestor(repo_path: &str, ancestor_sha: &str, descendant_ref: &str) -> bool {
+    run_git(
+        repo_path,
+        &["merge-base", "--is-ancestor", ancestor_sha, descendant_ref],
+    )
+    .is_ok()
+}
+
+/// Lightweight pre-flight check before generating a PR.
+/// Uses local refs + a tiny `git ls-remote --heads` (no object download, no ref mutation)
+/// to detect whether the current branch or target branch is out of date.
+pub fn check_pr_sync_status(repo_path: &str, target_branch: &str) -> Result<PrSyncStatus, String> {
+    let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "HEAD".to_string());
+
+    let current_upstream = resolve_current_upstream_ref(repo_path, &current_branch);
+    let target_remote_ref = resolve_target_remote_ref(repo_path, target_branch);
+
+    let current_behind_upstream = current_upstream
+        .as_deref()
+        .and_then(|up| {
+            run_git(repo_path, &["rev-list", "--count", &format!("HEAD..{up}")])
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+
+    let target_is_local = run_git(
+        repo_path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{target_branch}"),
+        ],
+    )
+    .is_ok();
+
+    let target_behind_remote = if target_is_local {
+        target_remote_ref
+            .as_deref()
+            .and_then(|rem| {
+                run_git(
+                    repo_path,
+                    &["rev-list", "--count", &format!("{target_branch}..{rem}")],
+                )
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let current_behind_target = run_git(
+        repo_path,
+        &[
+            "rev-list",
+            "--count",
+            &format!("HEAD..{target_branch}"),
+        ],
+    )
+    .ok()
+    .and_then(|s| s.trim().parse::<usize>().ok())
+    .unwrap_or(0);
+
+    let cur_remote_pair = current_upstream
+        .as_deref()
+        .and_then(|r| split_remote_tracking_ref(repo_path, r));
+    let tgt_remote_pair = target_remote_ref
+        .as_deref()
+        .and_then(|r| split_remote_tracking_ref(repo_path, r));
+
+    // Group remote head checks by remote name to avoid redundant handshakes.
+    let mut remote_queries: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if let Some((ref r, ref b)) = cur_remote_pair {
+        remote_queries.entry(r.clone()).or_default().push(b.clone());
+    }
+    if let Some((ref r, ref b)) = tgt_remote_pair {
+        remote_queries.entry(r.clone()).or_default().push(b.clone());
+    }
+
+    let mut remote_shas: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
+    for (remote, branches) in &remote_queries {
+        let b_refs: Vec<&str> = branches.iter().map(|s| s.as_str()).collect();
+        let fetched = ls_remote_head_shas(repo_path, remote, &b_refs);
+        for (b, sha) in fetched {
+            remote_shas.insert((remote.clone(), b), sha);
         }
     }
 
-    remote_ref
+    let current_remote_has_newer = cur_remote_pair
+        .as_ref()
+        .and_then(|pair| remote_shas.get(pair))
+        .map(|sha| !is_commit_ancestor(repo_path, sha, "HEAD"))
+        .unwrap_or(false);
+
+    let target_remote_has_newer = tgt_remote_pair
+        .as_ref()
+        .and_then(|pair| remote_shas.get(pair))
+        .map(|sha| !is_commit_ancestor(repo_path, sha, target_branch))
+        .unwrap_or(false);
+
+    let needs_update = current_behind_upstream > 0
+        || current_remote_has_newer
+        || target_behind_remote > 0
+        || target_remote_has_newer
+        || current_behind_target > 0;
+
+    let (remote_name, target_remote_branch) = match tgt_remote_pair {
+        Some((r, b)) => (Some(r), Some(b)),
+        None => (None, None),
+    };
+
+    logger::info(
+        "ai-pr",
+        format!(
+            "check_pr_sync_status current={current_branch} target={target_branch} cur_behind_up={current_behind_upstream} cur_remote_newer={current_remote_has_newer} tgt_behind_rem={target_behind_remote} tgt_remote_newer={target_remote_has_newer} cur_behind_tgt={current_behind_target} needs_update={needs_update}"
+        ),
+    );
+
+    Ok(PrSyncStatus {
+        current_branch,
+        target_branch: target_branch.to_string(),
+        current_behind_upstream,
+        current_remote_has_newer,
+        target_behind_remote,
+        target_remote_has_newer,
+        current_behind_target,
+        needs_update,
+        remote_name,
+        target_remote_branch,
+    })
+}
+
+/// Update local code before generating a PR:
+/// 1) Pull current branch from its upstream if behind.
+/// 2) Fetch latest target branch (and fast-forward local target branch if applicable).
+/// 3) Merge latest target branch into current branch if current branch is behind target.
+pub fn sync_pr_branch(repo_path: &str, target_branch: &str) -> Result<MergeResult, String> {
+    let status = check_pr_sync_status(repo_path, target_branch)?;
+    let mut actions: Vec<String> = Vec::new();
+
+    // Step 1: Pull current branch from upstream if behind
+    if status.current_behind_upstream > 0 || status.current_remote_has_newer {
+        let pull_res = pull_branch(repo_path, None)?;
+        if pull_res.status == "conflicts" {
+            return Ok(pull_res);
+        }
+        if pull_res.status != "up_to_date" {
+            actions.push(pull_res.message);
+        }
+    }
+
+    // Step 2: Refresh target branch from remote if remote exists and is ahead
+    let mut merge_source = target_branch.to_string();
+    if let (Some(ref remote), Some(ref remote_branch)) =
+        (&status.remote_name, &status.target_remote_branch)
+    {
+        if status.target_behind_remote > 0 || status.target_remote_has_newer {
+            let refspec =
+                format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
+            run_git(repo_path, &["fetch", "--no-tags", remote, &refspec])?;
+
+            let target_is_local = run_git(
+                repo_path,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{target_branch}"),
+                ],
+            )
+            .is_ok();
+            let remote_ref = format!("{remote}/{remote_branch}");
+            if target_is_local && target_branch != status.current_branch {
+                let ff_refspec = format!("{remote_branch}:{target_branch}");
+                if run_git(repo_path, &["fetch", "--no-tags", remote, &ff_refspec]).is_err() {
+                    // Local target branch cannot be fast-forwarded; merge from remote tracking ref
+                    merge_source = remote_ref;
+                }
+            } else if !target_is_local {
+                merge_source = remote_ref;
+            }
+            actions.push(format!("Fetched '{remote}/{remote_branch}'"));
+        }
+    }
+
+    // Step 3: Merge target into current branch if current branch is behind target
+    let behind_target_now = run_git(
+        repo_path,
+        &["rev-list", "--count", &format!("HEAD..{merge_source}")],
+    )
+    .ok()
+    .and_then(|s| s.trim().parse::<usize>().ok())
+    .unwrap_or(0);
+
+    if behind_target_now > 0 {
+        let merge_res = merge_branch(repo_path, &merge_source)?;
+        if merge_res.status == "conflicts" {
+            return Ok(merge_res);
+        }
+        if merge_res.status != "up_to_date" {
+            actions.push(merge_res.message.clone());
+        }
+        return Ok(MergeResult {
+            status: "merged".to_string(),
+            message: if actions.is_empty() {
+                merge_res.message
+            } else {
+                actions.join(" · ")
+            },
+            repo: merge_res.repo,
+        });
+    }
+
+    let repo = inspect_repo(repo_path)?;
+    let (final_status, final_msg) = if actions.is_empty() {
+        ("up_to_date".to_string(), "Already up to date".to_string())
+    } else {
+        ("merged".to_string(), actions.join(" · "))
+    };
+    Ok(MergeResult {
+        status: final_status,
+        message: final_msg,
+        repo,
+    })
 }
 
 struct PrDiffContext {
@@ -4725,20 +4952,9 @@ pub fn ai_generate_pr(
     let current_branch = run_git(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".to_string());
-    let diff_target = {
-        let has_progress = progress.is_some();
-        let mut forward = |p: &AiProgress| {
-            if let Some(cb) = progress.as_deref_mut() {
-                cb(p);
-            }
-        };
-        let fetch_progress: Option<&mut dyn FnMut(&AiProgress)> = if has_progress {
-            Some(&mut forward)
-        } else {
-            None
-        };
-        resolve_and_refresh_pr_diff_base(repo_path, target_branch, &config.language, fetch_progress)
-    };
+    // Always compute PR diff strictly against the local target ref instead of silently fetching
+    // from remote (staleness is guarded upfront by `check_pr_sync_status`).
+    let diff_target = target_branch.to_string();
     let is_cli = config.provider == "cli";
     let skill_block = if !skill_paths.is_empty() {
         load_skills_progressive(SkillTaskKind::PrGenerate, skill_paths, is_cli)
@@ -7600,11 +7816,38 @@ mod tests {
         run_git(b, &["push", "origin", &main_branch]).unwrap();
         let expected_remote_tip = run_git(b, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
 
-        // In A, passing the stale local branch name should fetch and resolve to `origin/<main_branch>` at the new tip
-        let resolved = resolve_and_refresh_pr_diff_base(a, &main_branch, "zh", None);
-        assert_eq!(resolved, format!("origin/{main_branch}"));
-        let fetched_tip = run_git(a, &["rev-parse", &resolved]).unwrap().trim().to_string();
-        assert_eq!(fetched_tip, expected_remote_tip);
+        // Create a feature branch in A so we simulate a real PR (feat -> main_branch)
+        run_git(a, &["checkout", "-b", "feat/demo"]).unwrap();
+        fs::write(work_a.join("feat.txt"), "feature\n").unwrap();
+        run_git(a, &["add", "feat.txt"]).unwrap();
+        run_git(a, &["commit", "-m", "feat: demo"]).unwrap();
+
+        // 1) Pre-flight check detects remote update WITHOUT mutating local refs
+        let before_tip = run_git(a, &["rev-parse", &format!("origin/{main_branch}")])
+            .unwrap()
+            .trim()
+            .to_string();
+        let status = check_pr_sync_status(a, &main_branch).unwrap();
+        assert!(status.needs_update);
+        assert!(status.target_remote_has_newer);
+        let after_check_tip = run_git(a, &["rev-parse", &format!("origin/{main_branch}")])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(before_tip, after_check_tip, "check must not silently fetch");
+
+        // 2) Explicit sync_pr_branch updates target and merges latest into current branch
+        let sync_res = sync_pr_branch(a, &main_branch).unwrap();
+        assert_eq!(sync_res.status, "merged");
+        let synced_tip = run_git(a, &["rev-parse", &format!("origin/{main_branch}")])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(synced_tip, expected_remote_tip);
+
+        // 3) Re-checking now reports up-to-date
+        let status_after = check_pr_sync_status(a, &main_branch).unwrap();
+        assert!(!status_after.needs_update);
 
         let _ = fs::remove_dir_all(&base);
     }

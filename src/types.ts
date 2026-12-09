@@ -161,6 +161,19 @@ export interface SkillPrSubmitResult {
   prUrl: string | null;
 }
 
+export interface PrSyncStatus {
+  currentBranch: string;
+  targetBranch: string;
+  currentBehindUpstream: number;
+  currentRemoteHasNewer: boolean;
+  targetBehindRemote: number;
+  targetRemoteHasNewer: boolean;
+  currentBehindTarget: number;
+  needsUpdate: boolean;
+  remoteName?: string | null;
+  targetRemoteBranch?: string | null;
+}
+
 export interface AiConflictResolution {
   resolvedCode: string;
   explanation: string;

@@ -5129,3 +5129,66 @@ body,
   font-size: 11px;
   color: var(--text-muted);
 }
+
+.pr-sync-guard-modal {
+  width: min(500px, calc(100vw - 32px));
+}
+
+.pr-sync-guard-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.pr-sync-guard-icon {
+  color: var(--warning, #d29922);
+  flex-shrink: 0;
+}
+
+.pr-sync-guard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pr-sync-guard-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.pr-sync-guard-reasons {
+  margin: 0;
+  padding: 10px 12px 10px 26px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+.pr-sync-guard-reasons li + li {
+  margin-top: 4px;
+}
+
+.pr-sync-guard-error {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(248, 81, 73, 0.12);
+  border: 1px solid rgba(248, 81, 73, 0.35);
+  color: var(--danger, #f85149);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pr-sync-guard-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
