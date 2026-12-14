@@ -42,6 +42,7 @@ import type {
   MergeResult,
   PrSyncStatus,
   RepoInfo,
+  SkillPrSubmitResult,
   ThreeWayMergeData,
 } from "./types";
 import { MergeWorkspace } from "./components/MergeWorkspace";
@@ -55,6 +56,7 @@ import { AiOutputModal, SkillRunnerModal, resolvePrSkillPath } from "./component
 import { PrSyncGuardModal } from "./components/PrSyncGuardModal";
 import { UpdateModal, runUpdateCheck, type UpdateModalState } from "./components/UpdateModal";
 import { useAiProgress } from "./hooks/useAiProgress";
+import { initTaskNotificationListeners, notifyTaskComplete } from "./utils/taskNotify";
 import {
   AI_CONFIG_CHANGED_EVENT,
   AiSettingsModal,
@@ -518,7 +520,31 @@ export function App() {
   const [renameModal, setRenameModal] = useState<{ oldName: string; newName: string } | null>(
     null
   );
+  const [worktreeBranchDeleteModal, setWorktreeBranchDeleteModal] = useState<{
+    branch: string;
+    forceBranch: boolean;
+    worktreePath: string;
+  } | null>(null);
+  const [forceRemoveWorktree, setForceRemoveWorktree] = useState(false);
+  const [removingWorktreeBranch, setRemovingWorktreeBranch] = useState(false);
+  const [worktreeBranchDeleteError, setWorktreeBranchDeleteError] = useState<string | null>(null);
+  const [prModalMinimized, setPrModalMinimized] = useState(false);
+  const prModalMinimizedRef = useRef(false);
+  const [prModalUnread, setPrModalUnread] = useState(false);
+  const [prSkillStatus, setPrSkillStatus] = useState<{
+    submitting: boolean;
+    result: SkillPrSubmitResult | null;
+    error: string | null;
+  }>({ submitting: false, result: null, error: null });
   const [refreshToken, setRefreshToken] = useState(0);
+
+  useEffect(() => {
+    prModalMinimizedRef.current = prModalMinimized;
+  }, [prModalMinimized]);
+
+  useEffect(() => {
+    return initTaskNotificationListeners();
+  }, []);
 
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeAction, setNoticeAction] = useState<{
@@ -1105,9 +1131,18 @@ export function App() {
         setNoticeAction(null);
       }
       setNotice(result.message);
+      notifyTaskComplete({
+        title: t("notify.pushDoneTitle"),
+        body: result.message,
+      });
     } catch (e) {
       console.error("[GitMerged] push failed:", e);
-      setError(String(e));
+      const msg = String(e);
+      setError(msg);
+      notifyTaskComplete({
+        title: t("notify.pushFailedTitle"),
+        body: msg,
+      });
     } finally {
       setPushing(false);
     }
@@ -1202,7 +1237,65 @@ export function App() {
       bumpRefresh();
       setNotice(t("notice.branchDeleted", { branch: branchName }));
     } catch (e) {
-      setError(String(e));
+      const msg = String(e);
+      const wtMatch = msg.match(/(?:used by worktree|checked out) at ['"]([^'"]+)['"]/i);
+      const wtPath = wtMatch?.[1]?.trim();
+      if (wtPath && wtPath !== repo.path) {
+        setWorktreeBranchDeleteModal({
+          branch: branchName,
+          forceBranch: force,
+          worktreePath: wtPath,
+        });
+        setForceRemoveWorktree(false);
+        setWorktreeBranchDeleteError(null);
+        return;
+      }
+      setError(msg);
+    }
+  };
+
+  const handleConfirmRemoveWorktreeAndDeleteBranch = async () => {
+    if (!repo || !worktreeBranchDeleteModal || removingWorktreeBranch) return;
+    const { branch, forceBranch, worktreePath } = worktreeBranchDeleteModal;
+    setRemovingWorktreeBranch(true);
+    setWorktreeBranchDeleteError(null);
+    let worktreeRemoved = false;
+    try {
+      await invoke<RepoInfo>("worktree_remove_cmd", {
+        repoPath: repo.path,
+        worktreePath,
+        force: forceRemoveWorktree,
+      });
+      worktreeRemoved = true;
+      const info = await invoke<RepoInfo>("delete_branch_cmd", {
+        repoPath: repo.path,
+        branch,
+        force: forceBranch,
+      });
+      setRepo(info);
+      if (compareBranch === branch) {
+        setCompareBranch(null);
+        setActiveTab("log");
+      }
+      setWorktreeBranchDeleteModal(null);
+      setForceRemoveWorktree(false);
+      bumpRefresh();
+      setNotice(t("worktree.branchDeletedNotice", { branch }));
+    } catch (e) {
+      const msg = String(e);
+      if (worktreeRemoved) {
+        bumpRefresh();
+        setWorktreeBranchDeleteModal(null);
+        setForceRemoveWorktree(false);
+        setError(msg);
+      } else {
+        setWorktreeBranchDeleteError(msg);
+        if (!forceRemoveWorktree && /modified or untracked|use --force/i.test(msg)) {
+          setForceRemoveWorktree(true);
+        }
+      }
+    } finally {
+      setRemovingWorktreeBranch(false);
     }
   };
 
@@ -1379,6 +1472,9 @@ export function App() {
     setGeneratingPr(true);
     setPrOutputTarget(targetBranch);
     setPrOutput((prev) => prev ?? "");
+    setPrModalMinimized(false);
+    setPrModalUnread(false);
+    setPrSkillStatus({ submitting: false, result: null, error: null });
     const progressChannel = prAiProgress.start();
     try {
       const prTpl = loadPrTemplate().trim();
@@ -1399,10 +1495,27 @@ export function App() {
       });
       if (prGenSeqRef.current === seq) {
         setPrOutput(md);
+        if (prModalMinimizedRef.current) {
+          setPrModalUnread(true);
+        }
+        notifyTaskComplete({
+          title: t("notify.prGenDoneTitle"),
+          body: t("notify.prGenDoneBody", { target: targetBranch }),
+          notifyWhenFocused: prModalMinimizedRef.current,
+        });
       }
     } catch (e) {
       if (prGenSeqRef.current === seq) {
-        setPrError(String(e));
+        const msg = String(e);
+        setPrError(msg);
+        if (prModalMinimizedRef.current) {
+          setPrModalUnread(true);
+        }
+        notifyTaskComplete({
+          title: t("notify.prGenFailedTitle"),
+          body: msg,
+          notifyWhenFocused: prModalMinimizedRef.current,
+        });
       }
     } finally {
       if (prGenSeqRef.current === seq) {
@@ -1921,7 +2034,15 @@ export function App() {
               <WorktreesPanel
                 repoPath={repo.path}
                 refreshToken={refreshToken}
+                disabled={repo.isMerging || repo.isRebasing}
                 onOpenWorktree={(p) => void openRepoByPath(p)}
+                onRepoUpdated={(nextRepo, msg) => {
+                  setRepo(nextRepo);
+                  setError(null);
+                  if (msg) setNotice(msg);
+                  bumpRefresh();
+                }}
+                onError={(err) => setError(err)}
               />
             </div>
           </div>
@@ -2178,6 +2299,41 @@ export function App() {
                 onClick={(e) => e.stopPropagation()}
                 style={{ marginRight: "6px" }}
               >
+                {prOutput !== null && prModalMinimized && (
+                  <button
+                    type="button"
+                    className={`pr-bg-pill ${
+                      prError || prSkillStatus.error
+                        ? "is-error"
+                        : generatingPr || prSkillStatus.submitting
+                          ? "is-running"
+                          : "is-done"
+                    }`}
+                    title={t("pr.pillHint")}
+                    onClick={() => {
+                      setPrModalMinimized(false);
+                      setPrModalUnread(false);
+                    }}
+                  >
+                    {generatingPr || prSkillStatus.submitting ? (
+                      <RefreshCw size={12} className="spin" />
+                    ) : (
+                      <Sparkles size={12} />
+                    )}
+                    <span>
+                      {generatingPr
+                        ? t("pr.pillGenerating")
+                        : prSkillStatus.submitting
+                          ? t("pr.pillSubmitting")
+                          : prError || prSkillStatus.error
+                            ? t("pr.pillFailed")
+                            : prSkillStatus.result
+                              ? t("pr.pillSubmitted")
+                              : t("pr.pillReady")}
+                    </span>
+                    {prModalUnread && <span className="pr-bg-pill-dot" aria-hidden="true" />}
+                  </button>
+                )}
                 <button
                   className={`lang-btn pr-trigger-btn has-tooltip tooltip-right ${
                     prMenuOpen ? "is-open" : ""
@@ -2964,6 +3120,91 @@ export function App() {
         />
       )}
 
+      {worktreeBranchDeleteModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!removingWorktreeBranch) {
+              setWorktreeBranchDeleteModal(null);
+              setWorktreeBranchDeleteError(null);
+            }
+          }}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">
+                <Trash2 size={14} />
+                <span>{t("worktree.branchDeleteTitle")}</span>
+              </div>
+              <button
+                className="icon-btn"
+                disabled={removingWorktreeBranch}
+                onClick={() => {
+                  setWorktreeBranchDeleteModal(null);
+                  setWorktreeBranchDeleteError(null);
+                }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="modal-field">
+                <span className="modal-label">
+                  {t("worktree.branchDeleteDesc", {
+                    branch: worktreeBranchDeleteModal.branch,
+                  })}
+                </span>
+                <code className="modal-base-pill" style={{ wordBreak: "break-all" }}>
+                  {worktreeBranchDeleteModal.worktreePath}
+                </code>
+              </div>
+              <label className="modal-checkbox">
+                <input
+                  type="checkbox"
+                  checked={forceRemoveWorktree}
+                  disabled={removingWorktreeBranch}
+                  onChange={(e) => setForceRemoveWorktree(e.target.checked)}
+                />
+                <span>{t("worktree.forceCheck")}</span>
+              </label>
+              {worktreeBranchDeleteError && (
+                <div
+                  style={{
+                    fontSize: "12px",
+                    color: "#ff9ca5",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                  }}
+                >
+                  {worktreeBranchDeleteError}
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                className="btn btn-sm"
+                disabled={removingWorktreeBranch}
+                onClick={() => {
+                  setWorktreeBranchDeleteModal(null);
+                  setWorktreeBranchDeleteError(null);
+                }}
+              >
+                {t("branch.cancel")}
+              </button>
+              <button
+                className="btn btn-sm btn-danger"
+                disabled={removingWorktreeBranch}
+                onClick={() => void handleConfirmRemoveWorktreeAndDeleteBranch()}
+              >
+                {removingWorktreeBranch
+                  ? t("worktree.branchDeleting")
+                  : t("worktree.branchDeleteConfirm")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {prSyncGuard && (
         <PrSyncGuardModal
           status={prSyncGuard}
@@ -3000,6 +3241,32 @@ export function App() {
               ? { repoPath: repo.path, targetBranch: prOutputTarget }
               : null
           }
+          minimized={prModalMinimized}
+          onMinimize={() => {
+            setPrModalMinimized(true);
+            setPrModalUnread(false);
+          }}
+          onSkillPrStatusChange={(status) => {
+            setPrSkillStatus(status);
+            if (!status.submitting && (status.result || status.error)) {
+              if (prModalMinimizedRef.current) {
+                setPrModalUnread(true);
+              }
+              if (status.result) {
+                notifyTaskComplete({
+                  title: t("notify.prSubmitDoneTitle"),
+                  body: status.result.prUrl || prOutputTarget,
+                  notifyWhenFocused: prModalMinimizedRef.current,
+                });
+              } else if (status.error) {
+                notifyTaskComplete({
+                  title: t("notify.prSubmitFailedTitle"),
+                  body: status.error,
+                  notifyWhenFocused: prModalMinimizedRef.current,
+                });
+              }
+            }
+          }}
           onClose={() => {
             if (generatingPr) {
               prGenSeqRef.current += 1;
@@ -3008,6 +3275,9 @@ export function App() {
             }
             setPrOutput(null);
             setPrError(null);
+            setPrModalMinimized(false);
+            setPrModalUnread(false);
+            setPrSkillStatus({ submitting: false, result: null, error: null });
           }}
         />
       )}

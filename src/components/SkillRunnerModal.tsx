@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Play, RefreshCw, RotateCcw, Save, Search, Sparkles, Terminal, X, Zap } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, Minimize2, Play, RefreshCw, RotateCcw, Save, Search, Sparkles, Terminal, X, Zap } from "lucide-react";
 import type { AiCommitConfig, SkillEntry, SkillPrSubmitResult } from "../types";
 import {
   AI_CONFIG_CHANGED_EVENT,
@@ -433,6 +433,13 @@ interface AiOutputModalProps {
     repoPath: string;
     targetBranch: string;
   } | null;
+  minimized?: boolean;
+  onMinimize?: () => void;
+  onSkillPrStatusChange?: (status: {
+    submitting: boolean;
+    result: SkillPrSubmitResult | null;
+    error: string | null;
+  }) => void;
   onClose: () => void;
 }
 
@@ -485,6 +492,9 @@ export function AiOutputModal({
   loadingLabel,
   onCreatePr,
   skillPrContext = null,
+  minimized = false,
+  onMinimize,
+  onSkillPrStatusChange,
   onClose,
 }: AiOutputModalProps) {
   const { t } = useI18n();
@@ -512,12 +522,13 @@ export function AiOutputModal({
   };
 
   useEffect(() => {
+    if (minimized) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") handleClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, loading, submittingSkillPr]);
+  }, [onClose, loading, submittingSkillPr, minimized]);
 
   const effectiveContent = isPrMode ? draft : content;
 
@@ -544,6 +555,7 @@ export function AiOutputModal({
     setSkillPrError(null);
     setSkillPrResult(null);
     setSubmittingSkillPr(true);
+    onSkillPrStatusChange?.({ submitting: true, result: null, error: null });
     const channel = skillPrProgress.start();
     try {
       const res = await invoke<SkillPrSubmitResult>("ai_submit_pr_via_skill_cmd", {
@@ -556,8 +568,11 @@ export function AiOutputModal({
         progress: channel,
       });
       setSkillPrResult(res);
+      onSkillPrStatusChange?.({ submitting: false, result: res, error: null });
     } catch (e) {
-      setSkillPrError(String(e));
+      const msg = String(e);
+      setSkillPrError(msg);
+      onSkillPrStatusChange?.({ submitting: false, result: null, error: msg });
     } finally {
       skillPrProgress.stop();
       setSubmittingSkillPr(false);
@@ -575,6 +590,7 @@ export function AiOutputModal({
   return (
     <div
       className="modal-backdrop"
+      style={minimized ? { display: "none" } : undefined}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !loading && !submittingSkillPr) {
           onClose();
@@ -618,6 +634,15 @@ export function AiOutputModal({
               <button className="btn btn-sm" onClick={() => void handleCopy()}>
                 {copied ? <Check size={12} /> : <Copy size={12} />}{" "}
                 {copied ? t("ai.copied") : t("ai.copyMarkdown")}
+              </button>
+            )}
+            {onMinimize && (
+              <button
+                className="icon-btn"
+                title={t("pr.minimizeBtn")}
+                onClick={onMinimize}
+              >
+                <Minimize2 size={14} />
               </button>
             )}
             <button className="icon-btn" onClick={handleClose}>

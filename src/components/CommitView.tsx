@@ -36,6 +36,7 @@ import type {
 import { DiffViewer } from "./DiffViewer";
 import { AiProgressPanel } from "./AiProgressPanel";
 import { useAiProgress } from "../hooks/useAiProgress";
+import { notifyTaskComplete } from "../utils/taskNotify";
 import {
   FileChangeList,
   loadFileViewMode,
@@ -229,15 +230,28 @@ export function CommitView({
           ? tryApplyClarifyLocally(result, defaultAnswer, false, result.message) ?? result.message
           : "";
         setClarifyDraft(initialDraft);
+        notifyTaskComplete({
+          title: t("notify.aiCommitDoneTitle"),
+          body: result.question || result.message.slice(0, 80),
+        });
       } else {
         setCommitClarify(null);
         setClarifyAnswer("");
         setClarifyCloseTask(false);
         setClarifyDraft("");
         setMessage(result.message);
+        notifyTaskComplete({
+          title: t("notify.aiCommitDoneTitle"),
+          body: result.message.split("\n")[0] || result.message.slice(0, 80),
+        });
       }
     } catch (e) {
-      onError(String(e));
+      const msg = String(e);
+      onError(msg);
+      notifyTaskComplete({
+        title: t("notify.aiCommitFailedTitle"),
+        body: msg,
+      });
     } finally {
       commitProgress.stop();
       setGeneratingAi(false);
@@ -637,10 +651,24 @@ export function CommitView({
       onRepoUpdated(result.repo, result.pushError ? undefined : result.message);
       if (result.pushError) {
         onError(result.pushError);
+        notifyTaskComplete({
+          title: t("notify.pushFailedTitle"),
+          body: result.pushError,
+        });
+      } else {
+        notifyTaskComplete({
+          title: push ? t("notify.commitPushDoneTitle") : t("notify.commitDoneTitle"),
+          body: result.message,
+        });
       }
       await loadChanges();
     } catch (e) {
-      onError(String(e));
+      const msg = String(e);
+      onError(msg);
+      notifyTaskComplete({
+        title: t("notify.commitFailedTitle"),
+        body: msg,
+      });
       await loadChanges();
     } finally {
       setSubmitting(null);

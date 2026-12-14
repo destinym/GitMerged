@@ -161,6 +161,7 @@ pub struct WorktreeEntry {
     pub head: String,
     pub is_main: bool,
     pub is_current: bool,
+    pub prunable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1780,11 +1781,13 @@ pub fn list_worktrees(repo_path: &str) -> Result<Vec<WorktreeEntry>, String> {
     let mut cur_path = String::new();
     let mut cur_head = String::new();
     let mut cur_branch = String::new();
+    let mut cur_prunable = false;
 
     let flush = |entries: &mut Vec<WorktreeEntry>,
                  path: &mut String,
                  head: &mut String,
-                 branch: &mut String| {
+                 branch: &mut String,
+                 prunable: &mut bool| {
         if path.is_empty() {
             return;
         }
@@ -1802,27 +1805,75 @@ pub fn list_worktrees(repo_path: &str) -> Result<Vec<WorktreeEntry>, String> {
             head: short_head,
             is_main,
             is_current,
+            prunable: *prunable,
         });
         head.clear();
         branch.clear();
+        *prunable = false;
     };
 
     for line in out.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            flush(&mut entries, &mut cur_path, &mut cur_head, &mut cur_branch);
+            flush(
+                &mut entries,
+                &mut cur_path,
+                &mut cur_head,
+                &mut cur_branch,
+                &mut cur_prunable,
+            );
         } else if let Some(p) = trimmed.strip_prefix("worktree ") {
-            flush(&mut entries, &mut cur_path, &mut cur_head, &mut cur_branch);
+            flush(
+                &mut entries,
+                &mut cur_path,
+                &mut cur_head,
+                &mut cur_branch,
+                &mut cur_prunable,
+            );
             cur_path = p.trim().to_string();
         } else if let Some(h) = trimmed.strip_prefix("HEAD ") {
             cur_head = h.trim().to_string();
         } else if let Some(b) = trimmed.strip_prefix("branch ") {
             cur_branch = b.trim().strip_prefix("refs/heads/").unwrap_or(b.trim()).to_string();
+        } else if trimmed == "prunable" || trimmed.starts_with("prunable ") {
+            cur_prunable = true;
         }
     }
-    flush(&mut entries, &mut cur_path, &mut cur_head, &mut cur_branch);
+    flush(
+        &mut entries,
+        &mut cur_path,
+        &mut cur_head,
+        &mut cur_branch,
+        &mut cur_prunable,
+    );
 
     Ok(entries)
+}
+
+pub fn remove_worktree(
+    repo_path: &str,
+    worktree_path: &str,
+    force: bool,
+) -> Result<RepoInfo, String> {
+    let trimmed = worktree_path.trim();
+    if trimmed.is_empty() {
+        return Err("Worktree path cannot be empty".to_string());
+    }
+    if !std::path::Path::new(trimmed).exists() {
+        run_git(repo_path, &["worktree", "prune"])?;
+        return inspect_repo(repo_path);
+    }
+    if force {
+        run_git(repo_path, &["worktree", "remove", "--force", trimmed])?;
+    } else {
+        run_git(repo_path, &["worktree", "remove", trimmed])?;
+    }
+    inspect_repo(repo_path)
+}
+
+pub fn prune_worktrees(repo_path: &str) -> Result<RepoInfo, String> {
+    run_git(repo_path, &["worktree", "prune"])?;
+    inspect_repo(repo_path)
 }
 
 fn is_ai_noise_path(path: &str) -> bool {

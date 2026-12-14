@@ -107,6 +107,7 @@ export interface WorktreeEntry {
   head: string;
   isMain: boolean;
   isCurrent: boolean;
+  prunable: boolean;
 }
 
 export type AiProvider = "openai" | "anthropic" | "cli";

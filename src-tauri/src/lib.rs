@@ -5,7 +5,7 @@ mod logger;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
@@ -18,8 +18,8 @@ use git::{
     generate_ai_commit_message, get_branch_file_diff, get_commit_file_diff, get_commit_files,
     get_commits_file_diff, get_file_blame, get_file_history, get_git_log, get_last_commit_message,
     get_repo_changes_counts, get_working_file_diff, inspect_repo, list_reflog, list_stashes, list_tags,
-    list_working_changes, list_worktrees, merge_branch, pull_branch, push_current_branch, push_tag,
-    read_three_stages, rebase_branch, rename_branch, reset_to_commit, revert_commit,
+    list_working_changes, list_worktrees, merge_branch, prune_worktrees, pull_branch, push_current_branch, push_tag,
+    read_three_stages, rebase_branch, remove_worktree, rename_branch, reset_to_commit, revert_commit,
     revert_working_hunk, run_interactive_rebase, run_skill, run_skill_in_terminal, save_and_stage,
     stash_apply,
     stash_drop, stash_save, sync_pr_branch, test_ai_connection, AiBatchConflictItem, AiCommitConfig,
@@ -486,6 +486,81 @@ fn reflog_list_cmd(repo_path: String, limit: Option<usize>) -> Result<Vec<Reflog
 #[tauri::command]
 fn worktree_list_cmd(repo_path: String) -> Result<Vec<WorktreeEntry>, String> {
     list_worktrees(&repo_path)
+}
+
+#[tauri::command]
+async fn worktree_remove_cmd(
+    repo_path: String,
+    worktree_path: String,
+    force: bool,
+) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || remove_worktree(&repo_path, &worktree_path, force))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn worktree_prune_cmd(repo_path: String) -> Result<RepoInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || prune_worktrees(&repo_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(target_os = "macos")]
+fn escape_applescript_string(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
+        .replace('\r', " ")
+}
+
+#[tauri::command]
+fn notify_task_complete_cmd(
+    app: tauri::AppHandle,
+    title: String,
+    body: String,
+    badge_count: Option<i64>,
+    bounce: Option<bool>,
+) -> Result<(), String> {
+    if let Some(win) = app.webview_windows().values().next() {
+        if let Some(count) = badge_count {
+            let _ = win.set_badge_count(if count > 0 { Some(count) } else { None });
+        }
+        if bounce.unwrap_or(false) {
+            let _ = win.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let escaped_title = escape_applescript_string(&title);
+        let escaped_body = escape_applescript_string(&body);
+        std::thread::spawn(move || {
+            let script = format!(
+                "display notification \"{}\" with title \"{}\" sound name \"Glass\"",
+                escaped_body, escaped_title
+            );
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .output();
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&title, &body);
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn set_dock_badge_cmd(app: tauri::AppHandle, count: Option<i64>) -> Result<(), String> {
+    if let Some(win) = app.webview_windows().values().next() {
+        let _ = win.set_badge_count(count.filter(|&c| c > 0));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1083,6 +1158,10 @@ pub fn run() {
             file_blame_cmd,
             reflog_list_cmd,
             worktree_list_cmd,
+            worktree_remove_cmd,
+            worktree_prune_cmd,
+            notify_task_complete_cmd,
+            set_dock_badge_cmd,
             generate_ai_commit_cmd,
             ai_resolve_conflict_cmd,
             ai_resolve_conflicts_batch_cmd,
