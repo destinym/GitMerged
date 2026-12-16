@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Update } from "@tauri-apps/plugin-updater";
 import {
@@ -55,6 +56,7 @@ import { WorktreesPanel } from "./components/WorktreesPanel";
 import { AiOutputModal, SkillRunnerModal, resolvePrSkillPath } from "./components/SkillRunnerModal";
 import { PrSyncGuardModal } from "./components/PrSyncGuardModal";
 import { UpdateModal, runUpdateCheck, type UpdateModalState } from "./components/UpdateModal";
+import { WindowsTitleBar } from "./components/WindowsTitleBar";
 import { useAiProgress } from "./hooks/useAiProgress";
 import { initTaskNotificationListeners, notifyTaskComplete } from "./utils/taskNotify";
 import {
@@ -266,8 +268,16 @@ function saveRecentRepos(paths: string[]) {
   }
 }
 
+const IS_WINDOWS =
+  typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+
+function pathBaseName(p: string): string {
+  const parts = p.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || p;
+}
+
 export function App() {
-  const { setLocale, t } = useI18n();
+  const { locale, setLocale, t } = useI18n();
   const [repo, setRepo] = useState<RepoInfo | null>(null);
   const [recentRepos, setRecentRepos] = useState<string[]>(loadRecentRepos);
   const [openRepoTabs, setOpenRepoTabs] = useState<string[]>(() => {
@@ -302,6 +312,11 @@ export function App() {
     } catch {
       // ignore
     }
+    void getCurrentWindow()
+      .setTheme(theme)
+      .catch(() => {
+        // ignore outside Tauri runtime
+      });
   }, [theme]);
 
   const toggleTheme = useCallback(
@@ -381,6 +396,32 @@ export function App() {
       unlisteners.forEach((fn) => fn());
     };
   }, [setLocale, toggleTheme, toggleSidebar]);
+
+  // Windows custom titlebar replaces native menu accelerators, so bind Ctrl+, and Ctrl+B here
+  useEffect(() => {
+    if (!IS_WINDOWS) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.altKey || e.metaKey) return;
+      if (e.key === ",") {
+        e.preventDefault();
+        setGlobalAiSettingsOpen(true);
+      } else if (e.key.toLowerCase() === "b") {
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        toggleSidebar();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [toggleSidebar]);
   const [fetching, setFetching] = useState(false);
   const [autoFetching, setAutoFetching] = useState(false);
   const [autoFetchMinutes, setAutoFetchMinutes] = useState<AutoFetchMinutes>(loadAutoFetchMinutes);
@@ -1737,7 +1778,23 @@ export function App() {
             : null;
 
   return (
-    <div className="app-shell">
+    <div className={IS_WINDOWS ? "app-root is-windows" : "app-root"}>
+      {IS_WINDOWS && (
+        <WindowsTitleBar
+          theme={theme}
+          locale={locale}
+          repoName={repo ? pathBaseName(repo.path) : undefined}
+          branch={repo?.branch}
+          onOpenSettings={() => setGlobalAiSettingsOpen(true)}
+          onToggleSidebar={toggleSidebar}
+          onToggleTheme={toggleTheme}
+          onSetLocale={setLocale}
+          onCheckUpdate={() => {
+            void triggerUpdateCheckRef.current(false);
+          }}
+        />
+      )}
+      <div className="app-shell">
       {!sidebarCollapsed && (
         <>
           <aside className="sidebar" style={{ width: `${sidebarWidth}px` }}>
@@ -2106,7 +2163,7 @@ export function App() {
             <div className="repo-tabs-scroll">
               {openRepoTabs.map((tabPath) => {
                 const isActive = repo?.path === tabPath;
-                const name = tabPath.split("/").pop() || tabPath;
+                const name = pathBaseName(tabPath);
                 const tabChanges = isActive
                   ? (repo?.changesCount ?? 0)
                   : (tabChangeCounts[tabPath] ?? 0);
@@ -2223,7 +2280,7 @@ export function App() {
                         onClick={() => openRepoByPath(p)}
                         title={p}
                       >
-                        <span className="welcome-recent-name">{p.split("/").pop() || p}</span>
+                        <span className="welcome-recent-name">{pathBaseName(p)}</span>
                         <span className="welcome-recent-path">{p}</span>
                       </button>
                     ))}
@@ -2290,7 +2347,7 @@ export function App() {
                   onClick={() => setActiveTab("merge")}
                 >
                   <GitMerge size={14} />{" "}
-                  {t("tab.merge", { file: mergeData.filePath.split("/").pop() ?? mergeData.filePath })}
+                  {t("tab.merge", { file: pathBaseName(mergeData.filePath) })}
                 </button>
               )}
               <div className="top-tabs-spacer" />
@@ -3323,6 +3380,7 @@ export function App() {
           }}
         />
       )}
+      </div>
     </div>
   );
 }

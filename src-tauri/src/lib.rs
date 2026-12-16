@@ -4,8 +4,11 @@ mod logger;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
+#[cfg(not(target_os = "windows"))]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-use tauri::{Emitter, Manager};
+#[cfg(not(target_os = "windows"))]
+use tauri::Emitter;
+use tauri::Manager;
 
 use diff3::{compute_three_way, ThreeWayMergeData, TwoWayDiffData};
 use git::{
@@ -980,133 +983,150 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let open_settings = MenuItem::with_id(
-                app,
-                "menu-open-settings",
-                "AI & Templates Settings...",
-                true,
-                Some("CmdOrCtrl+,"),
-            )?;
-            let toggle_sidebar =
-                MenuItem::with_id(app, "menu-toggle-sidebar", "Toggle Sidebar", true, Some("CmdOrCtrl+B"))?;
-            let toggle_theme =
-                MenuItem::with_id(app, "menu-toggle-theme", "Toggle Light / Dark Theme", true, None::<&str>)?;
-            let lang_zh =
-                MenuItem::with_id(app, "menu-lang-zh", "中文 (简体)", true, None::<&str>)?;
-            let lang_en =
-                MenuItem::with_id(app, "menu-lang-en", "English", true, None::<&str>)?;
-            let lang_menu = Submenu::with_items(app, "Language / 语言", true, &[&lang_zh, &lang_en])?;
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_decorations(false);
+                    let _ = win.set_shadow(true);
+                    let _ = win.set_theme(Some(tauri::Theme::Dark));
+                }
+            }
 
-            let view_menu = Submenu::with_items(
-                app,
-                "View",
-                true,
-                &[
-                    &open_settings,
-                    &PredefinedMenuItem::separator(app)?,
-                    &toggle_sidebar,
-                    &toggle_theme,
-                    &PredefinedMenuItem::separator(app)?,
-                    &lang_menu,
-                ],
-            )?;
+            #[cfg(not(target_os = "windows"))]
+            {
+                let open_settings = MenuItem::with_id(
+                    app,
+                    "menu-open-settings",
+                    "AI & Templates Settings...",
+                    true,
+                    Some("CmdOrCtrl+,"),
+                )?;
+                let toggle_sidebar =
+                    MenuItem::with_id(app, "menu-toggle-sidebar", "Toggle Sidebar", true, Some("CmdOrCtrl+B"))?;
+                let toggle_theme =
+                    MenuItem::with_id(app, "menu-toggle-theme", "Toggle Light / Dark Theme", true, None::<&str>)?;
+                let lang_zh =
+                    MenuItem::with_id(app, "menu-lang-zh", "中文 (简体)", true, None::<&str>)?;
+                let lang_en =
+                    MenuItem::with_id(app, "menu-lang-en", "English", true, None::<&str>)?;
+                let lang_menu = Submenu::with_items(app, "Language / 语言", true, &[&lang_zh, &lang_en])?;
 
-            let edit_menu = Submenu::with_items(
-                app,
-                "Edit",
-                true,
-                &[
-                    &PredefinedMenuItem::undo(app, None)?,
-                    &PredefinedMenuItem::redo(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::cut(app, None)?,
-                    &PredefinedMenuItem::copy(app, None)?,
-                    &PredefinedMenuItem::paste(app, None)?,
-                    &PredefinedMenuItem::select_all(app, None)?,
-                ],
-            )?;
+                let view_menu = Submenu::with_items(
+                    app,
+                    "View",
+                    true,
+                    &[
+                        &open_settings,
+                        &PredefinedMenuItem::separator(app)?,
+                        &toggle_sidebar,
+                        &toggle_theme,
+                        &PredefinedMenuItem::separator(app)?,
+                        &lang_menu,
+                    ],
+                )?;
 
-            let check_update_help = MenuItem::with_id(
-                app,
-                "menu-check-update-help",
-                "Check for Updates... / 检查更新",
-                true,
-                None::<&str>,
-            )?;
-            let open_github = MenuItem::with_id(
-                app,
-                "menu-open-github",
-                "GitHub / Support & Community",
-                true,
-                None::<&str>,
-            )?;
-            let help_menu = Submenu::with_items(
-                app,
-                "Help",
-                true,
-                &[&check_update_help, &PredefinedMenuItem::separator(app)?, &open_github],
-            )?;
+                let edit_menu = Submenu::with_items(
+                    app,
+                    "Edit",
+                    true,
+                    &[
+                        &PredefinedMenuItem::undo(app, None)?,
+                        &PredefinedMenuItem::redo(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::cut(app, None)?,
+                        &PredefinedMenuItem::copy(app, None)?,
+                        &PredefinedMenuItem::paste(app, None)?,
+                        &PredefinedMenuItem::select_all(app, None)?,
+                    ],
+                )?;
 
-            #[cfg(target_os = "macos")]
-            let check_update_app = MenuItem::with_id(
-                app,
-                "menu-check-update",
-                "Check for Updates... / 检查更新",
-                true,
-                None::<&str>,
-            )?;
+                let check_update_help = MenuItem::with_id(
+                    app,
+                    "menu-check-update-help",
+                    "Check for Updates... / 检查更新",
+                    true,
+                    None::<&str>,
+                )?;
+                let open_github = MenuItem::with_id(
+                    app,
+                    "menu-open-github",
+                    "GitHub / Support & Community",
+                    true,
+                    None::<&str>,
+                )?;
+                let help_menu = Submenu::with_items(
+                    app,
+                    "Help",
+                    true,
+                    &[&check_update_help, &PredefinedMenuItem::separator(app)?, &open_github],
+                )?;
 
-            #[cfg(target_os = "macos")]
-            let app_menu = Submenu::with_items(
-                app,
-                "GitMerged",
-                true,
-                &[
-                    &PredefinedMenuItem::about(app, None, None)?,
-                    &check_update_app,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::services(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::hide(app, None)?,
-                    &PredefinedMenuItem::hide_others(app, None)?,
-                    &PredefinedMenuItem::show_all(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::quit(app, None)?,
-                ],
-            )?;
+                #[cfg(target_os = "macos")]
+                let check_update_app = MenuItem::with_id(
+                    app,
+                    "menu-check-update",
+                    "Check for Updates... / 检查更新",
+                    true,
+                    None::<&str>,
+                )?;
 
-            #[cfg(target_os = "macos")]
-            let menu = Menu::with_items(app, &[&app_menu, &edit_menu, &view_menu, &help_menu])?;
+                #[cfg(target_os = "macos")]
+                let app_menu = Submenu::with_items(
+                    app,
+                    "GitMerged",
+                    true,
+                    &[
+                        &PredefinedMenuItem::about(app, None, None)?,
+                        &check_update_app,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::services(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::hide(app, None)?,
+                        &PredefinedMenuItem::hide_others(app, None)?,
+                        &PredefinedMenuItem::show_all(app, None)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &PredefinedMenuItem::quit(app, None)?,
+                    ],
+                )?;
 
-            #[cfg(not(target_os = "macos"))]
-            let menu = Menu::with_items(app, &[&edit_menu, &view_menu, &help_menu])?;
+                #[cfg(target_os = "macos")]
+                let menu = Menu::with_items(app, &[&app_menu, &edit_menu, &view_menu, &help_menu])?;
 
-            app.set_menu(menu)?;
+                #[cfg(not(target_os = "macos"))]
+                let menu = Menu::with_items(app, &[&edit_menu, &view_menu, &help_menu])?;
+
+                app.set_menu(menu)?;
+            }
             Ok(())
         })
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "menu-open-settings" => {
-                let _ = app.emit("menu:open-settings", ());
+        .on_menu_event(|app, event| {
+            #[cfg(not(target_os = "windows"))]
+            match event.id().as_ref() {
+                "menu-open-settings" => {
+                    let _ = app.emit("menu:open-settings", ());
+                }
+                "menu-toggle-sidebar" => {
+                    let _ = app.emit("menu:toggle-sidebar", ());
+                }
+                "menu-toggle-theme" => {
+                    let _ = app.emit("menu:toggle-theme", ());
+                }
+                "menu-lang-zh" => {
+                    let _ = app.emit("menu:set-locale", "zh-CN");
+                }
+                "menu-lang-en" => {
+                    let _ = app.emit("menu:set-locale", "en");
+                }
+                "menu-check-update" | "menu-check-update-help" => {
+                    let _ = app.emit("menu:check-update", ());
+                }
+                "menu-open-github" => {
+                    open_external_url("https://github.com/destinym/gitmerged");
+                }
+                _ => {}
             }
-            "menu-toggle-sidebar" => {
-                let _ = app.emit("menu:toggle-sidebar", ());
-            }
-            "menu-toggle-theme" => {
-                let _ = app.emit("menu:toggle-theme", ());
-            }
-            "menu-lang-zh" => {
-                let _ = app.emit("menu:set-locale", "zh-CN");
-            }
-            "menu-lang-en" => {
-                let _ = app.emit("menu:set-locale", "en");
-            }
-            "menu-check-update" | "menu-check-update-help" => {
-                let _ = app.emit("menu:check-update", ());
-            }
-            "menu-open-github" => {
-                open_external_url("https://github.com/destinym/gitmerged");
-            }
-            _ => {}
+            #[cfg(target_os = "windows")]
+            let _ = (app, event);
         })
         .invoke_handler(tauri::generate_handler![
             get_logs_cmd,
