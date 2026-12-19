@@ -3340,64 +3340,85 @@ fn format_hunk_context_block(hunk: &AiConflictHunkInput) -> String {
     sections.join("\n\n")
 }
 
+fn collect_batch_conflict_item(
+    item: &serde_json::Value,
+    expected_set: &HashSet<usize>,
+    seen: &mut HashSet<usize>,
+    results: &mut Vec<AiBatchConflictItem>,
+) {
+    let id = item
+        .get("id")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            item.get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.trim().trim_start_matches('#').parse::<u64>().ok())
+        })
+        .map(|n| n as usize);
+    let code = item
+        .get("resolvedCode")
+        .or_else(|| item.get("resolved_code"))
+        .and_then(|v| v.as_str());
+    if let (Some(id), Some(code)) = (id, code) {
+        if (!expected_set.is_empty() && !expected_set.contains(&id)) || !seen.insert(id) {
+            return;
+        }
+        let explanation = item
+            .get("explanation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        results.push(AiBatchConflictItem {
+            id,
+            resolved_code: normalize_newlines(code),
+            explanation,
+        });
+    }
+}
+
 fn parse_batch_conflict_resolutions(
     raw: &str,
     expected_ids: &[usize],
 ) -> Result<Vec<AiBatchConflictItem>, String> {
-    let val = extract_json_value(raw)
-        .ok_or_else(|| "AI response did not contain valid JSON for batch conflict resolution.".to_string())?;
-
-    let arr = if let Some(a) = val.as_array() {
-        a.as_slice()
-    } else if let Some(a) = val
-        .get("resolutions")
-        .or_else(|| val.get("hunks"))
-        .or_else(|| val.get("items"))
-        .and_then(|v| v.as_array())
-    {
-        a.as_slice()
-    } else {
-        return Err("AI batch JSON must be an array or an object containing `resolutions`.".to_string());
-    };
-
     let expected_set: HashSet<usize> = expected_ids.iter().copied().collect();
     let mut results: Vec<AiBatchConflictItem> = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
 
-    for item in arr {
-        let id = item
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .or_else(|| {
-                item.get("id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.trim().trim_start_matches('#').parse::<u64>().ok())
-            })
-            .map(|n| n as usize);
-        let code = item
-            .get("resolvedCode")
-            .or_else(|| item.get("resolved_code"))
-            .and_then(|v| v.as_str());
-        if let (Some(id), Some(code)) = (id, code) {
-            if (!expected_set.is_empty() && !expected_set.contains(&id)) || !seen.insert(id) {
-                continue;
+    if let Some(val) = extract_json_value(raw) {
+        if let Some(arr) = val.as_array().map(|a| a.as_slice()).or_else(|| {
+            val.get("resolutions")
+                .or_else(|| val.get("hunks"))
+                .or_else(|| val.get("items"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice())
+        }) {
+            for item in arr {
+                collect_batch_conflict_item(item, &expected_set, &mut seen, &mut results);
             }
-            let explanation = item
-                .get("explanation")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            results.push(AiBatchConflictItem {
-                id,
-                resolved_code: normalize_newlines(code),
-                explanation,
-            });
+            if !results.is_empty() {
+                return Ok(results);
+            }
         }
     }
 
+    // Fallback salvage for truncated JSON arrays or single-object replies:
+    // scan for every complete balanced `{...}` object emitted so far.
+    let mut search_from = 0usize;
+    while let Some(rel) = raw[search_from..].find('{') {
+        let abs = search_from + rel;
+        if let Some(slice) = extract_balanced_json_slice(&raw[abs..], '{', '}') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(slice) {
+                collect_batch_conflict_item(&val, &expected_set, &mut seen, &mut results);
+                search_from = abs + slice.len();
+                continue;
+            }
+        }
+        search_from = abs + 1;
+    }
+
     if results.is_empty() {
-        return Err("AI returned JSON, but no valid conflict resolutions matched the requested hunk IDs.".to_string());
+        return Err("AI response did not contain valid JSON for batch conflict resolution.".to_string());
     }
 
     Ok(results)
@@ -3660,18 +3681,31 @@ fn call_openai_with_readonly_tools(
 
     emit("[Deep] Analyzing conflict with read-only repo tools...\n");
 
+    let mut use_reasoning_effort = config.effective_reasoning_effort();
     for round in 0..=MAX_ROUNDS {
         let mut body = serde_json::json!({
             "model": config.model.trim(),
             "temperature": 0.2,
             "messages": messages,
         });
+        if let Some(effort) = use_reasoning_effort {
+            body["reasoning_effort"] = serde_json::Value::String(effort.to_string());
+        }
         if round < MAX_ROUNDS {
             body["tools"] = tools.clone();
             body["tool_choice"] = serde_json::Value::String("auto".to_string());
         }
         let body_str = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-        let raw_resp = post_json_with_curl(&endpoint, &headers, &body_str, config.cli_timeout_secs())?;
+        let raw_resp = match post_json_with_curl(&endpoint, &headers, &body_str, config.cli_timeout_secs()) {
+            Ok(resp) => resp,
+            Err(err) if use_reasoning_effort.is_some() && should_retry_without_reasoning_effort(&err) => {
+                use_reasoning_effort = None;
+                body.as_object_mut().map(|m| m.remove("reasoning_effort"));
+                let retry_body = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+                post_json_with_curl(&endpoint, &headers, &retry_body, config.cli_timeout_secs())?
+            }
+            Err(err) => return Err(err),
+        };
         let parsed: serde_json::Value = serde_json::from_str(&raw_resp)
             .map_err(|e| format!("Invalid OpenAI JSON response: {e}"))?;
 
@@ -3680,6 +3714,52 @@ fn call_openai_with_readonly_tools(
                 .get("message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("API error");
+            if use_reasoning_effort.is_some() && should_retry_without_reasoning_effort(msg) {
+                use_reasoning_effort = None;
+                body.as_object_mut().map(|m| m.remove("reasoning_effort"));
+                let retry_body = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+                let retry_resp = post_json_with_curl(&endpoint, &headers, &retry_body, config.cli_timeout_secs())?;
+                let retry_parsed: serde_json::Value = serde_json::from_str(&retry_resp)
+                    .map_err(|e| format!("Invalid OpenAI JSON response: {e}"))?;
+                if let Some(rerr) = retry_parsed.get("error") {
+                    let rmsg = rerr.get("message").and_then(|m| m.as_str()).unwrap_or("API error");
+                    return Err(format!("AI API error: {rmsg}"));
+                }
+                let message = retry_parsed
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c| c.get("message"))
+                    .ok_or_else(|| "AI response missing choices[0].message".to_string())?;
+                let tool_calls = message
+                    .get("tool_calls")
+                    .and_then(|t| t.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if tool_calls.is_empty() || round == MAX_ROUNDS {
+                    let content = message
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    emit(&content);
+                    return Ok(content);
+                }
+                messages.push(message.clone());
+                for tc in &tool_calls {
+                    let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call");
+                    let fn_name = tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+                    let args_raw = tc.get("function").and_then(|f| f.get("arguments")).and_then(|v| v.as_str()).unwrap_or("{}");
+                    let args_val: serde_json::Value = serde_json::from_str(args_raw).unwrap_or_else(|_| serde_json::json!({}));
+                    emit(&format!("[Deep] {fn_name}({args_raw})\n"));
+                    let tool_out = execute_readonly_repo_tool(repo_path, fn_name, &args_val);
+                    messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": tool_out,
+                    }));
+                }
+                continue;
+            }
             return Err(format!("AI API error: {msg}"));
         }
 
@@ -3831,7 +3911,7 @@ fn call_anthropic_with_readonly_tools(
     for round in 0..=MAX_ROUNDS {
         let mut body = serde_json::json!({
             "model": config.model.trim(),
-            "max_tokens": 4096,
+            "max_tokens": 8192,
             "system": system_prompt,
             "messages": messages,
         });
@@ -3906,6 +3986,39 @@ fn call_anthropic_with_readonly_tools(
     Err("Deep analysis exceeded maximum tool rounds without a final response.".to_string())
 }
 
+fn optimize_cli_for_direct_conflict(cli_command: &str) -> String {
+    let trimmed = cli_command.trim();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return trimmed.to_string();
+    }
+    let bin = Path::new(tokens[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tokens[0])
+        .to_lowercase();
+
+    // In standard (non-deep) conflict mode, all hunk context is already in the prompt.
+    // Disable built-in tools for `claude` so it responds in a single fast LLM turn instead
+    // of scanning files or loading heavy tool loops.
+    if bin == "claude" {
+        let has_tool_flag = tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "--tools" | "--allowedTools" | "--allowed-tools" | "--disallowedTools" | "--disallowed-tools"
+            )
+        });
+        if !has_tool_flag {
+            return if tokens.len() == 1 {
+                format!("{} --tools \"\"", tokens[0])
+            } else {
+                format!("{} --tools \"\" {}", tokens[0], tokens[1..].join(" "))
+            };
+        }
+    }
+    trimmed.to_string()
+}
+
 fn invoke_ai_for_conflict(
     config: &AiCommitConfig,
     cwd: Option<&str>,
@@ -3914,6 +4027,19 @@ fn invoke_ai_for_conflict(
     user_prompt: &str,
     mut progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
+    if !deep_mode && config.provider == "cli" {
+        let fast_cmd = optimize_cli_for_direct_conflict(&config.cli_command);
+        let temp_cwd = std::env::temp_dir();
+        let temp_cwd_str = temp_cwd.to_string_lossy();
+        return call_ai_cli_in_dir(
+            &fast_cmd,
+            &temp_cwd_str,
+            &format!("{system_prompt}\n\n{user_prompt}"),
+            config.cli_timeout_secs(),
+            progress,
+        );
+    }
+
     if deep_mode {
         if let Some(repo_path) = cwd {
             match config.provider.as_str() {
@@ -4120,6 +4246,52 @@ pub fn ai_resolve_conflicts_batch(
         ));
     }
     let user_prompt = user_sections.join("\n\n");
+
+    if config.provider == "cli" {
+        let cli_cmd = if deep_mode {
+            config.cli_command.clone()
+        } else {
+            optimize_cli_for_direct_conflict(&config.cli_command)
+        };
+        let temp_cwd = std::env::temp_dir();
+        let effective_cwd = if deep_mode {
+            cwd.unwrap_or("")
+        } else {
+            temp_cwd.to_str().unwrap_or("")
+        };
+        let full_prompt = format!("{system_prompt}\n\n{user_prompt}");
+        match call_ai_cli_in_dir_outcome(
+            &cli_cmd,
+            effective_cwd,
+            &full_prompt,
+            config.cli_timeout_secs(),
+            progress,
+        ) {
+            CliCallOutcome::Ok(raw) => return parse_batch_conflict_resolutions(&raw, &expected_ids),
+            CliCallOutcome::TimedOut {
+                error,
+                partial_stdout,
+            } => {
+                if !partial_stdout.trim().is_empty() {
+                    if let Ok(salvaged) =
+                        parse_batch_conflict_resolutions(&partial_stdout, &expected_ids)
+                    {
+                        logger::warn(
+                            "ai-conflict",
+                            format!(
+                                "CLI timed out during batch conflict resolution, salvaged {}/{} hunk(s) from partial output",
+                                salvaged.len(),
+                                expected_ids.len()
+                            ),
+                        );
+                        return Ok(salvaged);
+                    }
+                }
+                return Err(error);
+            }
+            CliCallOutcome::Err(err) => return Err(err),
+        }
+    }
 
     let raw = invoke_ai_for_conflict(config, cwd, deep_mode, &system_prompt, &user_prompt, progress)?;
     parse_batch_conflict_resolutions(&raw, &expected_ids)
@@ -6028,21 +6200,15 @@ fn call_openai_compatible_api_once(
     let timeout_secs = config.cli_timeout_secs().to_string();
     let mut cmd = Command::new("curl");
     hide_windows_console(&mut cmd);
-    cmd.args([
-        "-sS",
-        "--connect-timeout",
-        "30",
-        "--max-time",
-        &timeout_secs,
-        "-X",
-        "POST",
-    ]);
+    cmd.args(["-sS", "--connect-timeout", "30"]);
     if use_stream {
-        // Abort if the stream stalls with no bytes received for 30 consecutive seconds,
-        // while allowing active streaming responses to run up to `cli_timeout_secs`.
-        cmd.args(["-N", "--speed-limit", "1", "--speed-time", "30"]);
+        // Sliding inactivity timeout: do NOT cap total wall-clock time while tokens
+        // are actively streaming; only abort if the stream stalls for `cli_timeout_secs`.
+        cmd.args(["-N", "--speed-limit", "1", "--speed-time", &timeout_secs]);
+    } else {
+        cmd.args(["--max-time", &timeout_secs]);
     }
-    cmd.args([&endpoint, "-H", "Content-Type: application/json"]);
+    cmd.args(["-X", "POST", &endpoint, "-H", "Content-Type: application/json"]);
     if !config.api_key.trim().is_empty() {
         cmd.args(["-H", &format!("Authorization: Bearer {}", config.api_key.trim())]);
     }
@@ -6351,7 +6517,7 @@ fn call_anthropic_api(
 
     let body = serde_json::json!({
         "model": config.model.trim(),
-        "max_tokens": 4096,
+        "max_tokens": 8192,
         "system": system_prompt,
         "messages": [
             { "role": "user", "content": user_prompt }
@@ -6574,13 +6740,35 @@ fn kill_process_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+enum CliCallOutcome {
+    Ok(String),
+    TimedOut {
+        error: String,
+        partial_stdout: String,
+    },
+    Err(String),
+}
+
 fn call_ai_cli_in_dir(
     cli_command: &str,
     cwd: &str,
     full_prompt: &str,
     timeout_secs: u64,
-    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+    progress: Option<&mut dyn FnMut(&AiProgress)>,
 ) -> Result<String, String> {
+    match call_ai_cli_in_dir_outcome(cli_command, cwd, full_prompt, timeout_secs, progress) {
+        CliCallOutcome::Ok(out) => Ok(out),
+        CliCallOutcome::TimedOut { error, .. } | CliCallOutcome::Err(error) => Err(error),
+    }
+}
+
+fn call_ai_cli_in_dir_outcome(
+    cli_command: &str,
+    cwd: &str,
+    full_prompt: &str,
+    timeout_secs: u64,
+    mut progress: Option<&mut dyn FnMut(&AiProgress)>,
+) -> CliCallOutcome {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -6589,7 +6777,9 @@ fn call_ai_cli_in_dir(
 
     let raw_trimmed = cli_command.trim();
     if raw_trimmed.is_empty() {
-        return Err("Local AI CLI command is not configured (e.g. `claude -p`).".to_string());
+        return CliCallOutcome::Err(
+            "Local AI CLI command is not configured (e.g. `claude -p`).".to_string(),
+        );
     }
 
     // `agy -p` / `agy --print` requires the prompt as a flag argument rather than stdin.
@@ -6664,9 +6854,10 @@ fn call_ai_cli_in_dir(
 
     let cancel_guard = AiCancelGuard::register();
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start AI CLI `{trimmed}`: {e}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return CliCallOutcome::Err(format!("Failed to start AI CLI `{trimmed}`: {e}")),
+    };
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -6743,11 +6934,16 @@ fn call_ai_cli_in_dir(
         Some(text)
     };
 
-    let timeout = Duration::from_secs(timeout_secs);
+    let idle_timeout = Duration::from_secs(timeout_secs);
+    // Generous hard safety ceiling so a runaway process printing infinitely still terminates,
+    // while active streaming responses can run well beyond `timeout_secs`.
+    let max_total_timeout = Duration::from_secs(timeout_secs.saturating_mul(6).max(3600));
+    let mut last_activity = started;
+    let mut observed_total_bytes = 0usize;
     let mut last_stdout_bytes = 0usize;
     let mut last_stderr_bytes = 0usize;
     let mut last_progress_tick = Instant::now();
-    let mut timed_out = false;
+    let mut timed_out_reason: Option<&'static str> = None;
     let mut cancelled = false;
     let status = loop {
         if cancel_guard.is_cancelled() {
@@ -6757,8 +6953,21 @@ fn call_ai_cli_in_dir(
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if started.elapsed() >= timeout {
-                    timed_out = true;
+                let current_total_bytes = {
+                    let out_len = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    let err_len = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    out_len + err_len
+                };
+                if current_total_bytes > observed_total_bytes {
+                    observed_total_bytes = current_total_bytes;
+                    last_activity = Instant::now();
+                }
+                if last_activity.elapsed() >= idle_timeout {
+                    timed_out_reason = Some("idle");
+                    break None;
+                }
+                if started.elapsed() >= max_total_timeout {
+                    timed_out_reason = Some("max");
                     break None;
                 }
                 if let Some(cb) = progress.as_mut() {
@@ -6791,7 +7000,7 @@ fn call_ai_cli_in_dir(
             Err(e) => {
                 let msg = format!("AI CLI wait error: {e}");
                 logger::error("ai-cli", &msg);
-                return Err(msg);
+                return CliCallOutcome::Err(msg);
             }
         }
     };
@@ -6801,10 +7010,10 @@ fn call_ai_cli_in_dir(
     if cancelled {
         kill_process_tree(&mut child);
         logger::info("ai-cli", format!("CANCELLED ({elapsed_ms}ms) cmd=\"{trimmed}\""));
-        return Err("AI CLI cancelled by user.".to_string());
+        return CliCallOutcome::Err("AI CLI cancelled by user.".to_string());
     }
 
-    if timed_out {
+    if let Some(reason) = timed_out_reason {
         kill_process_tree(&mut child);
         let out_bytes = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let err_bytes = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -6827,13 +7036,24 @@ fn call_ai_cli_in_dir(
                 truncate_for_log(&stdout_clean, 400)
             ));
         }
-        let msg = format!(
-            "AI CLI `{trimmed}` timed out after {timeout_secs}s (elapsed {elapsed_ms}ms, received {} bytes of output){detail}. \
-             You can raise the timeout in AI settings (default {DEFAULT_CLI_TIMEOUT_SECS}s).",
-            out_bytes.len()
-        );
+        let msg = if reason == "max" {
+            format!(
+                "AI CLI `{trimmed}` timed out after reaching safety limit {}s (elapsed {elapsed_ms}ms, received {} bytes of output){detail}.",
+                max_total_timeout.as_secs(),
+                out_bytes.len()
+            )
+        } else {
+            format!(
+                "AI CLI `{trimmed}` timed out after {timeout_secs}s of inactivity (elapsed {elapsed_ms}ms, received {} bytes of output){detail}. \
+                 You can raise the timeout in AI settings (default {DEFAULT_CLI_TIMEOUT_SECS}s).",
+                out_bytes.len()
+            )
+        };
         logger::error("ai-cli", &msg);
-        return Err(msg);
+        return CliCallOutcome::TimedOut {
+            error: msg,
+            partial_stdout: stdout_clean,
+        };
     }
 
     let status = status.expect("loop only exits None when timed out");
@@ -6876,7 +7096,7 @@ fn call_ai_cli_in_dir(
             format!("AI CLI failed: {}", truncate_for_log(&stderr_clean, 500))
         };
         logger::error("ai-cli", format!("FAIL ({elapsed_ms}ms) {msg}"));
-        return Err(msg);
+        return CliCallOutcome::Err(msg);
     }
 
     if stdout_clean.trim().is_empty() && !stderr_clean.is_empty() {
@@ -6885,14 +7105,14 @@ fn call_ai_cli_in_dir(
             truncate_for_log(&stderr_clean, 500)
         );
         logger::error("ai-cli", format!("EMPTY ({elapsed_ms}ms) {msg}"));
-        return Err(msg);
+        return CliCallOutcome::Err(msg);
     }
 
     logger::info(
         "ai-cli",
         format!("OK ({elapsed_ms}ms) stdout_bytes={}", stdout_clean.len()),
     );
-    Ok(stdout_clean)
+    CliCallOutcome::Ok(stdout_clean)
 }
 
 pub fn fetch_repo(repo_path: &str) -> Result<RepoInfo, String> {
@@ -8169,5 +8389,51 @@ mod tests {
         assert!(commit_out.is_empty(), "unrelated skills must not load in Commit: {commit_out}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_batch_conflict_salvages_truncated_json_array() {
+        let truncated = r#"[
+            {"id": 1, "resolvedCode": "let a = 1;", "explanation": "kept local"},
+            {"id": 2, "resolvedCode": "let b = 2;\nlet c = 3;", "explanation": "merged both"},
+            {"id": 3, "resolvedCode": "let d = truncated..."#;
+        let items = parse_batch_conflict_resolutions(truncated, &[1, 2, 3])
+            .expect("should salvage complete objects from truncated batch output");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, 1);
+        assert_eq!(items[0].resolved_code, "let a = 1;");
+        assert_eq!(items[1].id, 2);
+        assert_eq!(items[1].resolved_code, "let b = 2;\nlet c = 3;");
+    }
+
+    #[test]
+    fn optimize_cli_disables_tools_for_claude_only_when_unset() {
+        assert_eq!(
+            optimize_cli_for_direct_conflict("claude -p"),
+            "claude --tools \"\" -p"
+        );
+        assert_eq!(
+            optimize_cli_for_direct_conflict("claude --tools Read -p"),
+            "claude --tools Read -p"
+        );
+        assert_eq!(
+            optimize_cli_for_direct_conflict("codex exec -"),
+            "codex exec -"
+        );
+    }
+
+    #[test]
+    fn call_ai_cli_extends_timeout_while_output_streams() {
+        std::env::set_var("SHELL", "/bin/sh");
+        let out = call_ai_cli_in_dir(
+            "echo chunk1; sleep 0.4; echo chunk2; sleep 0.4; echo chunk3; sleep 0.4; echo done",
+            "",
+            "",
+            1,
+            None,
+        )
+        .expect("CLI producing continuous output should not be killed by 1s idle timeout");
+        assert!(out.contains("chunk1"), "missing chunk1: {out}");
+        assert!(out.contains("done"), "missing done: {out}");
     }
 }

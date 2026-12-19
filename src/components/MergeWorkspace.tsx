@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ChevronUp,
@@ -291,6 +291,32 @@ function buildConflictHunkInput(
   };
 }
 
+function partitionConflictBatches(targets: MergeHunk[], deepMode: boolean): MergeHunk[][] {
+  const maxHunks = deepMode ? 2 : 4;
+  const maxChars = deepMode ? 6000 : 10000;
+  const batches: MergeHunk[][] = [];
+  let current: MergeHunk[] = [];
+  let currentChars = 0;
+
+  for (const h of targets) {
+    const hunkChars = h.baseText.length + h.oursText.length + h.theirsText.length;
+    if (
+      current.length > 0 &&
+      (current.length >= maxHunks || currentChars + hunkChars > maxChars)
+    ) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(h);
+    currentChars += hunkChars;
+  }
+  if (current.length > 0) {
+    batches.push(current);
+  }
+  return batches;
+}
+
 interface MergeDraftSnapshot {
   signature: string;
   choices: Record<number, HunkChoice>;
@@ -315,9 +341,15 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
   const [aiTexts, setAiTexts] = useState<Record<number, string>>({});
   const [aiExplanations, setAiExplanations] = useState<Record<number, string>>({});
   const [aiResolvingId, setAiResolvingId] = useState<number | null>(null);
-  const [aiBatchProgress, setAiBatchProgress] = useState<{ current: number; total: number } | null>(
-    null
-  );
+  const [aiBatchProgress, setAiBatchProgress] = useState<{
+    current: number;
+    total: number;
+    batchIndex: number;
+    batchCount: number;
+  } | null>(null);
+  const batchCancelRef = useRef(false);
+  const currentDraftKeyRef = useRef(getMergeDraftKey(repoPath, data.filePath));
+  currentDraftKeyRef.current = getMergeDraftKey(repoPath, data.filePath);
   const [deepMode, setDeepMode] = useState(false);
   const [refinePrompt, setRefinePrompt] = useState("");
   const [manualText, setManualText] = useState<string | null>(null);
@@ -527,70 +559,176 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
 
     const instruction = refinePrompt.trim();
     guardManualEdit(async () => {
-      const firstTarget = targets[0];
-      setActiveHunkId(firstTarget.id);
-      setJumpToken((n) => n + 1);
-      setAiResolvingId(firstTarget.id);
-      setAiBatchProgress({ current: 1, total: targets.length });
-      setStatusMsg(t("merge.aiResolvingBatch", { total: targets.length }));
-      const progressChannel = aiProgress.start();
+      batchCancelRef.current = false;
+      const ownerKey = getMergeDraftKey(repoPath, data.filePath);
+      const ownerSig = getMergeDataSignature(data);
+      const batches = partitionConflictBatches(targets, deepMode);
+
+      const workingChoices: Record<number, HunkChoice> = { ...choices };
+      const workingAiTexts: Record<number, string> = { ...aiTexts };
+      const workingExplanations: Record<number, string> = { ...aiExplanations };
+
+      let resolvedTotal = 0;
+      let partialError: string | null = null;
+      let stoppedEarlyOnPartial = false;
+
       try {
-        const snapshot = buildAiContextSnapshot(data, choices, aiTexts);
-        const windowLines = targets.length > 4 ? 12 : 16;
-        let minBeforeLine = 0;
-        const hunkInputs: AiConflictHunkInput[] = [];
-        for (const h of targets) {
-          const { input, afterEndLine } = buildConflictHunkInput(
-            h,
-            snapshot,
-            windowLines,
-            minBeforeLine
-          );
-          hunkInputs.push(input);
-          minBeforeLine = Math.max(minBeforeLine, afterEndLine);
-        }
-        const items = await invoke<AiBatchConflictItem[]>("ai_resolve_conflicts_batch_cmd", {
-          repoPath: repoPath ?? null,
-          filePath: data.filePath,
-          fileHeader: snapshot.fileHeader || null,
-          hunks: hunkInputs,
-          userInstruction: instruction || null,
-          deepMode,
-          config: cfg,
-          progress: progressChannel,
-        });
-        setManualText(null);
-        setAiTexts((prev) => {
-          const next = { ...prev };
-          for (const item of items) {
-            next[item.id] = item.resolvedCode;
+        for (let batchIdx = 0; batchIdx < batches.length; batchIdx++) {
+          if (batchCancelRef.current) break;
+
+          const batch = batches[batchIdx];
+          const firstTarget = batch[0];
+          if (currentDraftKeyRef.current === ownerKey) {
+            setActiveHunkId(firstTarget.id);
+            setJumpToken((n) => n + 1);
+            setAiResolvingId(firstTarget.id);
+            setAiBatchProgress({
+              current: resolvedTotal,
+              total: targets.length,
+              batchIndex: batchIdx + 1,
+              batchCount: batches.length,
+            });
+            setStatusMsg(
+              t("merge.aiResolvingBatch", {
+                current: resolvedTotal,
+                total: targets.length,
+                batchIndex: batchIdx + 1,
+                batchCount: batches.length,
+              })
+            );
           }
-          return next;
-        });
-        setAiExplanations((prev) => {
-          const next = { ...prev };
-          for (const item of items) {
-            if (item.explanation) {
-              next[item.id] = item.explanation;
+
+          const progressChannel = aiProgress.start();
+          try {
+            const snapshot = buildAiContextSnapshot(data, workingChoices, workingAiTexts);
+            const windowLines = batch.length > 3 ? 12 : 16;
+            let items: AiBatchConflictItem[];
+
+            if (batch.length === 1) {
+              const { input: hunkInput } = buildConflictHunkInput(batch[0], snapshot, 20);
+              const res = await invoke<AiConflictResolution>("ai_resolve_conflict_cmd", {
+                repoPath: repoPath ?? null,
+                filePath: data.filePath,
+                fileHeader: snapshot.fileHeader || null,
+                hunk: hunkInput,
+                userInstruction: instruction || null,
+                previousAiCode: null,
+                deepMode,
+                config: cfg,
+                progress: progressChannel,
+              });
+              items = [
+                {
+                  id: batch[0].id,
+                  resolvedCode: res.resolvedCode,
+                  explanation: res.explanation,
+                },
+              ];
+            } else {
+              let minBeforeLine = 0;
+              const hunkInputs: AiConflictHunkInput[] = [];
+              for (const h of batch) {
+                const { input, afterEndLine } = buildConflictHunkInput(
+                  h,
+                  snapshot,
+                  windowLines,
+                  minBeforeLine
+                );
+                hunkInputs.push(input);
+                minBeforeLine = Math.max(minBeforeLine, afterEndLine);
+              }
+              items = await invoke<AiBatchConflictItem[]>("ai_resolve_conflicts_batch_cmd", {
+                repoPath: repoPath ?? null,
+                filePath: data.filePath,
+                fileHeader: snapshot.fileHeader || null,
+                hunks: hunkInputs,
+                userInstruction: instruction || null,
+                deepMode,
+                config: cfg,
+                progress: progressChannel,
+              });
             }
+
+            // Immediately persist and apply completed hunks after each batch so progress
+            // is never lost if a later batch times out or is cancelled.
+            for (const item of items) {
+              workingAiTexts[item.id] = item.resolvedCode;
+              if (item.explanation) {
+                workingExplanations[item.id] = item.explanation;
+              }
+              workingChoices[item.id] = "ours";
+            }
+
+            mergeDraftCache.set(ownerKey, {
+              signature: ownerSig,
+              choices: { ...workingChoices },
+              aiTexts: { ...workingAiTexts },
+              aiExplanations: { ...workingExplanations },
+              manualText: null,
+            });
+
+            if (currentDraftKeyRef.current === ownerKey) {
+              setManualText(null);
+              setAiTexts({ ...workingAiTexts });
+              setAiExplanations({ ...workingExplanations });
+              setChoices({ ...workingChoices });
+            }
+
+            resolvedTotal += items.length;
+            if (items.length < batch.length) {
+              stoppedEarlyOnPartial = true;
+              break;
+            }
+          } catch (e) {
+            partialError = String(e);
+            break;
+          } finally {
+            aiProgress.stop();
           }
-          return next;
-        });
-        setChoices((prev) => {
-          const next = { ...prev };
-          for (const item of items) {
-            next[item.id] = "ours";
-          }
-          return next;
-        });
-        if (items.length > 0) {
-          if (instruction) {
-            setRefinePrompt("");
-          }
-          setStatusMsg(t("merge.aiResolvedBatch", { count: items.length }));
         }
-      } catch (e) {
-        setStatusMsg(String(e));
+
+        if (currentDraftKeyRef.current === ownerKey) {
+          const remaining = Math.max(0, targets.length - resolvedTotal);
+          if (partialError) {
+            if (resolvedTotal > 0) {
+              setStatusMsg(
+                t("merge.aiResolvedBatchPartial", {
+                  resolved: resolvedTotal,
+                  total: targets.length,
+                  remaining,
+                  error: partialError,
+                })
+              );
+            } else {
+              setStatusMsg(partialError);
+            }
+          } else if (batchCancelRef.current) {
+            if (resolvedTotal > 0) {
+              setStatusMsg(
+                t("merge.aiResolvedBatchPartial", {
+                  resolved: resolvedTotal,
+                  total: targets.length,
+                  remaining,
+                  error: t("merge.aiBatchCancelled"),
+                })
+              );
+            }
+          } else if (stoppedEarlyOnPartial && remaining > 0) {
+            setStatusMsg(
+              t("merge.aiResolvedBatchPartial", {
+                resolved: resolvedTotal,
+                total: targets.length,
+                remaining,
+                error: t("merge.aiPartialReturned"),
+              })
+            );
+          } else if (resolvedTotal > 0) {
+            if (instruction) {
+              setRefinePrompt("");
+            }
+            setStatusMsg(t("merge.aiResolvedBatch", { count: resolvedTotal }));
+          }
+        }
       } finally {
         aiProgress.stop();
         setAiResolvingId(null);
@@ -980,7 +1118,12 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
                 <Sparkles size={13} />
               )}
               {aiBatchProgress
-                ? t("merge.aiResolvingBatch", { total: aiBatchProgress.total })
+                ? t("merge.aiResolvingBatch", {
+                    current: aiBatchProgress.current,
+                    total: aiBatchProgress.total,
+                    batchIndex: aiBatchProgress.batchIndex,
+                    batchCount: aiBatchProgress.batchCount,
+                  })
                 : t("merge.aiResolveAll", { count: unresolvedConflictCount })}
             </button>
           )}
@@ -1043,9 +1186,15 @@ export function MergeWorkspace({ repoPath, data, onSave, onOpenAiSettings }: Mer
             ? t("merge.aiResolvingBatch", {
                 current: aiBatchProgress.current,
                 total: aiBatchProgress.total,
+                batchIndex: aiBatchProgress.batchIndex,
+                batchCount: aiBatchProgress.batchCount,
               })
             : t("ai.resolvingConflict")
         }
+        onCancel={() => {
+          batchCancelRef.current = true;
+          void invoke<number>("cancel_ai_cli_cmd");
+        }}
         className="ai-progress-banner"
       />
 
